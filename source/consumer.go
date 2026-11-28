@@ -27,6 +27,11 @@ type Consumer interface {
 	// Consume returns the next message from the configured topic. Waits until a
 	// message is available or until the context is canceled.
 	Consume(context.Context) (*Record, error)
+	// ConsumeN returns between 1 and n messages, in the same order Consume
+	// would return them one at a time. It waits for the first message, then
+	// takes what is already fetched without waiting for more, so it returns a
+	// short batch rather than holding records back. n must be greater than 0.
+	ConsumeN(ctx context.Context, n int) ([]*Record, error)
 	// Ack commits the offset to Kafka.
 	Ack(context.Context) error
 	// Close this consumer and the associated resources.

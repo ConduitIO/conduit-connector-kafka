@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/lang"
@@ -31,6 +32,34 @@ const (
 	MetadataKafkaHeaderPrefix = "kafka.header."
 )
 
+const (
+	// defaultBatchSize raises the batch this source hands the engine from the
+	// 100 it would inherit from the SDK (sdk.batch.size, adaptive since SDK
+	// v0.18.1) to 1000, for a pipeline that does not set one.
+	//
+	// The reason is Kafka's fetch shape rather than batching in general: one
+	// franz-go fetch carries up to 1MiB per partition, which is far more than
+	// 100 records at ordinary record sizes -- the kfake test in source/ gets
+	// 500 records from a single poll. A cap of 100 does not make the fetch
+	// smaller, it spreads one fetch over ten engine passes and leaves the
+	// remainder sitting in the iterator. Conduit's BenchmarkEnginePass
+	// (pkg/lifecycle-poc/funnel) measured 181ns/record at a batch of 100
+	// against 154ns at 1000, so the per-pass cost still left at 100 is worth
+	// about 15%. 1000 also matches commitOffsetsSize's default, so a full
+	// batch is one offset commit, and Kafka Connect's comparable consumer
+	// default is max.poll.records=500.
+	defaultBatchSize = 1000
+	// defaultBatchDelay keeps the 0 the SDK already defaults to, which is its
+	// adaptive batching: block for the first record, take what is already
+	// queued up to defaultBatchSize, return without waiting on a timer. It is
+	// pinned rather than left to the SDK so the pair is decided in one place
+	// and the generated spec states both. A fixed window would add up to its
+	// delay to every read on a sparse topic for no gain, since ConsumeN
+	// already returns only what the broker has delivered. A pipeline that
+	// wants fixed windows sets sdk.batch.delay above 0.
+	defaultBatchDelay = time.Duration(0)
+)
+
 type Source struct {
 	sdk.UnimplementedSource
 
@@ -42,7 +71,8 @@ type Source struct {
 	// emitMirrorMetadata is on (see emitLegacyHeaders).
 	mirrorHeaderTracker mirrorHeaderOmittedTracker
 	// partitionCounts caches the partition count per topic for
-	// kafka.partitions. Read is serialized, so it needs no lock.
+	// kafka.partitions. Reads are serialized (one read goroutine calls either
+	// Read or ReadN), so it needs no lock.
 	partitionCounts map[string]int32
 }
 
@@ -52,12 +82,23 @@ func NewSource() sdk.Source {
 
 // newSource returns the source without middleware, so tests can reach it.
 func newSource() *Source {
+	// The SDK decodes the configured sdk.batch.* values through these
+	// pointers, so every Source needs its own copies. Pointing them at shared
+	// package variables would let one source's configuration overwrite
+	// another's.
+	batchSize := defaultBatchSize
+	batchDelay := defaultBatchDelay
+
 	return &Source{
 		config: source.Config{
 			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
 				SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
 					PayloadEnabled: lang.Ptr(false),
 					KeyEnabled:     lang.Ptr(false),
+				},
+				SourceWithBatch: sdk.SourceWithBatch{
+					BatchSize:  &batchSize,
+					BatchDelay: &batchDelay,
 				},
 			},
 		},
@@ -105,7 +146,40 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	if err != nil {
 		return opencdc.Record{}, fmt.Errorf("failed getting a record: %w", err)
 	}
+	return s.buildRecord(ctx, rec), nil
+}
 
+// ReadN returns up to n records in one call. It blocks for the first record
+// and then takes what the consumer has already fetched, so a sparse topic
+// still returns promptly with a short batch.
+//
+// Without it the SDK falls back to calling Read once per record and
+// reassembling batches over a channel, while the consumer already fetches from
+// the broker in batches and hands them out one at a time -- the batch existed
+// and was taken apart again.
+//
+// Ordering (invariant 4): records keep the consumer's iterator order, which is
+// per-partition broker order, and that is the order the consumer's acker
+// expects acks in. Ownership: every record gets its own metadata map and its
+// own marshalled position, so nothing the SDK holds from an earlier batch is
+// reused (see [sdk.Source.ReadN]).
+func (s *Source) ReadN(ctx context.Context, n int) ([]opencdc.Record, error) {
+	recs, err := s.consumer.ConsumeN(ctx, n)
+	if err != nil {
+		return nil, fmt.Errorf("failed getting records: %w", err)
+	}
+
+	out := make([]opencdc.Record, len(recs))
+	for i, rec := range recs {
+		out[i] = s.buildRecord(ctx, rec)
+	}
+	return out, nil
+}
+
+// buildRecord converts a fetched Kafka record into an OpenCDC record. It is
+// called from the one goroutine that reads (Read or ReadN, never both at
+// once), which is what lets it touch s.partitionCounts without a lock.
+func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Record {
 	metadata := opencdc.Metadata{}
 	metadata.SetCollection(rec.Topic)
 	metadata.SetCreatedAt(rec.Timestamp)
@@ -137,7 +211,7 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 		metadata,
 		opencdc.RawData(rec.Key),
 		opencdc.RawData(rec.Value),
-	), nil
+	)
 }
 
 func (s *Source) Ack(ctx context.Context, _ opencdc.Position) error {

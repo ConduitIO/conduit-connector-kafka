@@ -83,6 +83,21 @@ func (mr *MockConsumerMockRecorder) Consume(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Consume", reflect.TypeOf((*MockConsumer)(nil).Consume), arg0)
 }
 
+// ConsumeN mocks base method.
+func (m *MockConsumer) ConsumeN(ctx context.Context, n int) ([]*Record, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ConsumeN", ctx, n)
+	ret0, _ := ret[0].([]*Record)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ConsumeN indicates an expected call of ConsumeN.
+func (mr *MockConsumerMockRecorder) ConsumeN(ctx, n any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConsumeN", reflect.TypeOf((*MockConsumer)(nil).ConsumeN), ctx, n)
+}
+
 // PartitionCount mocks base method.
 func (m *MockConsumer) PartitionCount(arg0 context.Context, arg1 string) (int32, error) {
 	m.ctrl.T.Helper()

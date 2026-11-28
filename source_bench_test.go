@@ -25,14 +25,25 @@ import (
 )
 
 // fakeConsumer is a source.Consumer that serves pre-built records so the Read
-// conversion path can be benchmarked in isolation (no network).
+// and ReadN conversion paths can be benchmarked in isolation (no network).
 type fakeConsumer struct {
 	rec *source.Record
+	// batch is what ConsumeN hands out, truncated to n. It stands for a fetch
+	// that is already in memory, which is what ConsumeN drains.
+	batch []*source.Record
 }
 
 func (f *fakeConsumer) Consume(context.Context) (*source.Record, error) { return f.rec, nil }
-func (f *fakeConsumer) Ack(context.Context) error                       { return nil }
-func (f *fakeConsumer) Close(context.Context) error                     { return nil }
+
+func (f *fakeConsumer) ConsumeN(_ context.Context, n int) ([]*source.Record, error) {
+	if n > len(f.batch) {
+		n = len(f.batch)
+	}
+	return f.batch[:n], nil
+}
+
+func (f *fakeConsumer) Ack(context.Context) error   { return nil }
+func (f *fakeConsumer) Close(context.Context) error { return nil }
 func (f *fakeConsumer) PartitionCount(context.Context, string) (int32, error) {
 	return 1, nil
 }
@@ -55,7 +66,11 @@ func buildSourceRecord(i int) *source.Record {
 
 func newBenchSource() *Source {
 	s := newSource()
-	s.consumer = &fakeConsumer{rec: buildSourceRecord(0)}
+	batch := make([]*source.Record, 1000)
+	for i := range batch {
+		batch[i] = buildSourceRecord(i)
+	}
+	s.consumer = &fakeConsumer{rec: buildSourceRecord(0), batch: batch}
 	return s
 }
 
@@ -71,5 +86,32 @@ func BenchmarkSourceRead(b *testing.B) {
 		if _, err := s.Read(ctx); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkSourceReadN measures the per-record cost of a batched read through
+// the same conversion path. It is the connector's own cost only: the engine's
+// fixed per-pass cost, which is what the batch actually amortizes, is not in
+// this process.
+func BenchmarkSourceReadN(b *testing.B) {
+	for _, n := range []int{1, 10, 100, 1000} {
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			s := newBenchSource()
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			read := 0
+			for read < b.N {
+				recs, err := s.ReadN(ctx, n)
+				if err != nil {
+					b.Fatal(err)
+				}
+				read += len(recs)
+			}
+			b.StopTimer()
+			// Report per record, not per call, so the sizes compare.
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(read), "ns/record")
+		})
 	}
 }
