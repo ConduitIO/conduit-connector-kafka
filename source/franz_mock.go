@@ -234,3 +234,41 @@ func (c *MockClientPollFetchesCall) DoAndReturn(f func(context.Context) kgo.Fetc
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
+
+// PollFetchesNonBlocking mocks base method.
+func (m *MockClient) PollFetchesNonBlocking() kgo.Fetches {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PollFetchesNonBlocking")
+	ret0, _ := ret[0].(kgo.Fetches)
+	return ret0
+}
+
+// PollFetchesNonBlocking indicates an expected call of PollFetchesNonBlocking.
+func (mr *MockClientMockRecorder) PollFetchesNonBlocking() *MockClientPollFetchesNonBlockingCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PollFetchesNonBlocking", reflect.TypeOf((*MockClient)(nil).PollFetchesNonBlocking))
+	return &MockClientPollFetchesNonBlockingCall{Call: call}
+}
+
+// MockClientPollFetchesNonBlockingCall wrap *gomock.Call
+type MockClientPollFetchesNonBlockingCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockClientPollFetchesNonBlockingCall) Return(arg0 kgo.Fetches) *MockClientPollFetchesNonBlockingCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockClientPollFetchesNonBlockingCall) Do(f func() kgo.Fetches) *MockClientPollFetchesNonBlockingCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockClientPollFetchesNonBlockingCall) DoAndReturn(f func() kgo.Fetches) *MockClientPollFetchesNonBlockingCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}

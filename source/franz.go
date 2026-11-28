@@ -36,8 +36,20 @@ type FranzConsumer struct {
 
 	iter *kgo.FetchesRecordIter
 
+	// pendingErr holds a fetch error that arrived on a non-blocking top-up
+	// poll in ConsumeN, while records were already in hand. It is surfaced by
+	// the next Consume, once the iterator is drained, so those records are
+	// handed out (and can be acked) before the error ends the read loop.
+	pendingErr error
+
 	retryGroupJoinErrors bool
 }
+
+// maxConsumeNPrealloc bounds the slice ConsumeN preallocates. The batch size
+// comes from configuration (sdk.batch.size), so it is a hint, not a trusted
+// allocation size: a pipeline that asks for ten million records must not make
+// every read allocate for ten million.
+const maxConsumeNPrealloc = 4096
 
 // Client is a franz-go kafka client.
 type Client interface {
@@ -45,6 +57,10 @@ type Client interface {
 	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
 	OptValue(opt any) any
 	PollFetches(ctx context.Context) kgo.Fetches
+	// PollFetchesNonBlocking returns the fetches the client has already
+	// buffered and never waits for the broker. An empty result means nothing
+	// was queued, not that the topic is exhausted.
+	PollFetchesNonBlocking() kgo.Fetches
 	// PartitionCount returns the number of partitions in the topic, or an error
 	// if the metadata request fails or the topic is unknown.
 	PartitionCount(ctx context.Context, topic string) (int32, error)
@@ -54,6 +70,20 @@ type Client interface {
 // PartitionCount helper, which the franz-go client does not expose directly.
 type kgoClient struct {
 	*kgo.Client
+}
+
+// PollFetchesNonBlocking returns whatever franz-go has already buffered,
+// without a broker round trip. A nil context is franz-go's documented
+// non-blocking poll: "If the context is nil, this function will return
+// immediately with any currently buffered records" (kgo.Client.PollRecords).
+// An already-cancelled context is not equivalent -- it returns an injected
+// error fetch and leaves the buffered records where they are.
+//
+// This is non-blocking because the connector does not set
+// kgo.BlockRebalanceOnPoll; with that option a poll waits for the rebalance
+// bookkeeping even with a nil context.
+func (c *kgoClient) PollFetchesNonBlocking() kgo.Fetches {
+	return c.Client.PollFetches(nil) //nolint:staticcheck // SA1012: a nil context is the documented non-blocking poll, see above
 }
 
 // PartitionCount reads topic metadata and returns the partition count.
@@ -111,42 +141,135 @@ func (c *FranzConsumer) PartitionCount(ctx context.Context, topic string) (int32
 }
 
 func (c *FranzConsumer) Consume(ctx context.Context) (*Record, error) {
+	if c.iter.Done() {
+		// Nothing is in hand, so an error stashed by a non-blocking top-up
+		// poll can be surfaced now without skipping a record.
+		if err := c.takePendingErr(); err != nil {
+			return nil, err
+		}
+	}
 	for c.iter.Done() {
 		fetches := c.client.PollFetches(ctx)
-		if err := fetches.Err(); err != nil {
-			// fetches.Err() reports only the first error. Log every one so a
-			// non-group error that rides along with a group-session error is
-			// not swallowed by the retry path below. The errors franz-go
-			// injects when the poll context ends or the client is closed are
-			// how every shutdown ends a poll, so they are not logged.
-			for _, fe := range fetches.Errors() {
-				if errors.Is(fe.Err, context.Canceled) ||
-					errors.Is(fe.Err, context.DeadlineExceeded) ||
-					errors.Is(fe.Err, kgo.ErrClientClosed) {
-					continue
-				}
-				sdk.Logger(ctx).Warn().Err(fe.Err).
-					Str("topic", fe.Topic).
-					Int32("partition", fe.Partition).
-					Msg("fetch error")
-			}
-			var errGroupSession *kgo.ErrGroupSession
-			if c.retryGroupJoinErrors &&
-				(errors.As(err, &errGroupSession) || strings.Contains(err.Error(), "unable to join group session")) {
-				sdk.Logger(ctx).Warn().Err(err).Msgf("group session error, retrying")
-				return nil, sdk.ErrBackoffRetry
-			}
-
+		if err := c.fetchErr(ctx, fetches); err != nil {
 			return nil, err
 		}
 		if fetches.Empty() {
 			continue // no records, keep polling
 		}
-		c.iter = fetches.RecordIter()
-		c.acker.Records(fetches.Records()...)
+		c.take(fetches)
 		break
 	}
 	return (*Record)(c.iter.Next()), nil
+}
+
+// ConsumeN returns between 1 and n records, blocking until the first one is
+// available or ctx is done. It blocks only for the first record: the rest come
+// from the fetch already in hand and from what franz-go has buffered since, so
+// a sparse topic yields a small batch immediately instead of waiting for n.
+//
+// Invariant 4 and the batchAcker's FIFO contract: every record comes from the
+// one iterator, in iterator order, which is the order batchAcker received the
+// same records (kgo.Fetches.Records and RecordIter walk the same fetch, topic
+// and partition traversal). Acks therefore keep matching records, and the
+// committed offsets stay a prefix of what was handed out (invariant 2).
+//
+// Invariant 1 is unaffected: nothing here acks or commits. A larger batch
+// widens the at-least-once replay window after a crash -- more records may be
+// delivered a second time on restart, which is the guarantee this connector
+// already ships (see "Delivery semantics" in the README), not a new risk.
+func (c *FranzConsumer) ConsumeN(ctx context.Context, n int) ([]*Record, error) {
+	// guard: consume_n_positive tests=TestFranzConsumer_ConsumeN_RejectsNonPositiveN
+	// n <= 0 would return an empty batch with a nil error, which the SDK's
+	// read loop treats as "nothing yet" and retries, spinning.
+	if n <= 0 {
+		return nil, fmt.Errorf("invalid number of records to consume: %d, must be greater than 0", n)
+	}
+
+	// Block for the first record. An empty batch with a nil error would make
+	// the SDK's read loop spin.
+	first, err := c.Consume(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	recs := make([]*Record, 0, min(n, maxConsumeNPrealloc))
+	recs = append(recs, first)
+
+	for len(recs) < n {
+		if c.iter.Done() && !c.takeBuffered(ctx) {
+			break
+		}
+		recs = append(recs, (*Record)(c.iter.Next()))
+	}
+	return recs, nil
+}
+
+// takeBuffered takes the fetches franz-go has already buffered, without
+// waiting for the broker, and reports whether the iterator now holds a record.
+//
+// A fetch error here is stashed, not returned: the caller is holding records
+// that must be handed out first, and dropping the error would hide a fetch
+// failure for good -- including the fake fetch franz-go injects for data loss
+// or an authorization failure. Records that ride along with an error are left
+// unacked and replay from the last committed offset, which is what the
+// blocking path does with them too.
+func (c *FranzConsumer) takeBuffered(ctx context.Context) bool {
+	fetches := c.client.PollFetchesNonBlocking()
+	// guard: top_up_error_stashed tests=TestFranzConsumer_ConsumeN_TopUpErrorSurfacesAfterBatch
+	if err := c.fetchErr(ctx, fetches); err != nil {
+		c.pendingErr = err
+		return false
+	}
+	if fetches.Empty() {
+		return false // nothing queued
+	}
+	c.take(fetches)
+	return !c.iter.Done()
+}
+
+// takePendingErr returns and clears the error stashed by takeBuffered.
+func (c *FranzConsumer) takePendingErr() error {
+	err := c.pendingErr
+	c.pendingErr = nil
+	return err
+}
+
+// take makes fetches the current batch: its records become the iterator and
+// are handed to the acker in the same order (see ConsumeN).
+func (c *FranzConsumer) take(fetches kgo.Fetches) {
+	c.iter = fetches.RecordIter()
+	c.acker.Records(fetches.Records()...)
+}
+
+// fetchErr returns the error to surface for fetches, or nil when the fetch
+// carries none. It logs every error on the way: fetches.Err() reports only the
+// first one, so a non-group error that rides along with a group-session error
+// would otherwise be swallowed by the retry path. The errors franz-go injects
+// when the poll context ends or the client is closed are how every shutdown
+// ends a poll, so they are not logged.
+func (c *FranzConsumer) fetchErr(ctx context.Context, fetches kgo.Fetches) error {
+	err := fetches.Err()
+	if err == nil {
+		return nil
+	}
+	for _, fe := range fetches.Errors() {
+		if errors.Is(fe.Err, context.Canceled) ||
+			errors.Is(fe.Err, context.DeadlineExceeded) ||
+			errors.Is(fe.Err, kgo.ErrClientClosed) {
+			continue
+		}
+		sdk.Logger(ctx).Warn().Err(fe.Err).
+			Str("topic", fe.Topic).
+			Int32("partition", fe.Partition).
+			Msg("fetch error")
+	}
+	var errGroupSession *kgo.ErrGroupSession
+	if c.retryGroupJoinErrors &&
+		(errors.As(err, &errGroupSession) || strings.Contains(err.Error(), "unable to join group session")) {
+		sdk.Logger(ctx).Warn().Err(err).Msgf("group session error, retrying")
+		return sdk.ErrBackoffRetry
+	}
+	return err
 }
 
 func (c *FranzConsumer) Ack(ctx context.Context) error {

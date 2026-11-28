@@ -33,6 +33,29 @@ and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
+### Batching
+
+The source reads in batches. It blocks for the first record, then hands over
+the records the broker has already delivered, up to `sdk.batch.size`; it
+never waits for a batch to fill. A sparse topic therefore still delivers
+straight away, a record at a time, while a busy one delivers full batches,
+which is what amortizes Conduit's fixed per-read cost.
+
+`sdk.batch.size` defaults to 1000 here, above the connector SDK's own
+default of 100, because one Kafka fetch carries up to 1MiB per partition --
+far more than 100 records at ordinary record sizes. A lower cap does not
+make the fetch smaller, it only spreads one fetch over more reads. Kafka
+Connect's comparable consumer default is `max.poll.records=500`.
+
+Set `sdk.batch.delay` above 0 to collect for a fixed window instead, or set
+both `sdk.batch.size` and `sdk.batch.delay` to 0 to read one record per call.
+
+The batch size does not change the guarantees below. The redelivery bound
+after a crash is `commitOffsetsSize`, not the batch size, because only acked
+records are ever committed; records read but not yet acked are not committed
+at all and are re-delivered, which is the at-least-once guarantee the source
+already provides.
+
 ## Destination
 
 The destination connector writes records to Kafka.
@@ -334,11 +357,11 @@ pipelines:
           # returns what is already queued without waiting.
           # Type: duration
           # Required: no
-          sdk.batch.delay: "0"
+          sdk.batch.delay: "0s"
           # Maximum size of batch before it gets read from the source.
           # Type: int
           # Required: no
-          sdk.batch.size: "100"
+          sdk.batch.size: "1000"
           # Specifies whether to use a schema context name. If set to false, no
           # schema context name will be used, and schemas will be saved with the
           # subject name specified in the connector (not safe because of name
