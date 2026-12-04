@@ -26,6 +26,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-kafka/common"
 	"github.com/matryer/is"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -274,9 +275,12 @@ func TestFranzProducer_Mirror_EnqueueBoundedByProduceTimeout(t *testing.T) {
 	defer release()
 	defer func() { _ = p.Close(context.Background()) }()
 
+	timeouts := metricProduceTimeouts.WithLabelValues(lingerTestTopic)
+	t0 := testutil.ToFloat64(timeouts)
 	start := time.Now()
 	n, err := p.Produce(context.Background(), lingerRecords(5, true))
 	elapsed := time.Since(start)
+	is.Equal(testutil.ToFloat64(timeouts)-t0, 1.0) // counted once
 
 	is.True(errors.Is(err, ErrCodeProduceTimeout))
 	is.Equal(n, 0)                   // nothing was confirmed, nothing is acked
