@@ -74,15 +74,14 @@ func resourceConfig(topic string, overrides map[string]string) kadm.ResourceConf
 // configuration through r, with a fixed clock.
 func topicConfigProducer(r topicConfigReader) *FranzProducer {
 	return &FranzProducer{
-		mirror:             true,
-		defaultTopic:       "dst",
-		describer:          r,
-		now:                func() time.Time { return fixedNow },
-		refreshInterval:    5 * time.Minute,
-		refreshMaxFailures: 3,
-		batchBytes:         1000012,
-		topicCfgs:          map[string]cachedTopicConfig{},
-		uncheckedWarned:    map[string]time.Time{},
+		mirror:          true,
+		defaultTopic:    "dst",
+		describer:       r,
+		now:             func() time.Time { return fixedNow },
+		refreshInterval: 5 * time.Minute,
+		batchBytes:      1000012,
+		topicCfgs:       map[string]cachedTopicConfig{},
+		uncheckedWarned: map[string]time.Time{},
 	}
 }
 

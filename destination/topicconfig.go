@@ -375,10 +375,6 @@ type cachedTopicConfig struct {
 	// stale forces a re-read on the next record, set after the broker rejected
 	// a record with INVALID_TIMESTAMP (the configuration changed under us).
 	stale bool
-	// failures counts consecutive transient refresh failures; nextRetry is the
-	// earliest time of the next read after one.
-	failures  int
-	nextRetry time.Time
 }
 
 // openMirrorChecks runs at Open in mirror mode. For a static topic it reads the
@@ -429,66 +425,42 @@ func (p *FranzProducer) checkMirrorTopicConfig(ctx context.Context, topic string
 	return cfg.checkTimestamp(topic, ts, p.now())
 }
 
-// refreshRetryDelay is how soon a failed refresh is read again, instead of
-// waiting a full interval.
-const refreshRetryDelay = 10 * time.Second
-
-// topicConfigFor returns the cached configuration of topic, reading it again
-// when it is older than the refresh interval or marked stale.
+// topicConfigFor returns the configuration of topic to check a record against.
 //
-// The first read has no earlier configuration to fall back on, so any failure
-// fails the record. A transient failure at a refresh keeps the last good
-// configuration, counts, and retries after refreshRetryDelay; the
-// topicConfigRefreshMaxFailures-th consecutive failure fails the record.
-// Anything not transient (authorization, a missing topic, an unclassified
-// error) fails at once.
+// Invariant 3 (fail closed): a cached configuration is served only while it is
+// younger than one refresh interval, and not marked stale. Past that the
+// configuration is read again, and if the read fails, for any reason, the
+// record fails with a coded error: the connector never produces under settings
+// it could not verify within the last interval. A tolerated failure that kept
+// serving the old configuration would let a lowered retention.ms or a changed
+// timestamp setting go unchecked for as long as the outage lasts. There is no
+// opt-in. The failed record is nacked, and the engine's recovery retries it
+// (bounded, see KAFKA_MIRROR_RECOVERY_UNBOUNDED), which reads the configuration
+// again.
 func (p *FranzProducer) topicConfigFor(ctx context.Context, topic string) (topicConfig, error) {
 	now := p.now()
 	p.topicCfgMu.Lock()
 	e, ok := p.topicCfgs[topic]
-	if ok {
-		due := e.stale || now.Sub(e.readAt) >= p.refreshInterval
-		if e.failures > 0 && !e.stale {
-			due = !now.Before(e.nextRetry)
-		}
-		if !due {
-			cfg := e.cfg
-			p.topicCfgMu.Unlock()
-			return cfg, nil
-		}
-	}
+	fresh := ok && !e.stale && now.Sub(e.readAt) < p.refreshInterval
+	cfg := e.cfg
 	p.topicCfgMu.Unlock()
-
-	cfg, err := readTopicConfig(ctx, p.describer, topic)
-	if err == nil {
-		p.storeTopicConfig(topic, cfg)
+	if fresh {
 		return cfg, nil
 	}
 
-	var re *readError
-	if !ok || !errors.As(err, &re) || !re.transient {
+	cfg, err := readTopicConfig(ctx, p.describer, topic)
+	// guard: mirror-stale-config-refused tests=^TestTopicConfig_NoStaleConfigServed$
+	if err != nil {
+		if ok {
+			sdk.Logger(ctx).Warn().Err(err).Str("topic", topic).
+				Int(MetricRefreshFailures, 1).
+				Msg("refreshing the destination topic configuration failed; the cached configuration is older than " +
+					"topicConfigRefreshInterval and is not used, so no record is produced to this topic until it can be read")
+		}
 		return topicConfig{}, err
 	}
-
-	p.topicCfgMu.Lock()
-	e.failures++
-	e.nextRetry = now.Add(refreshRetryDelay)
-	failures, keep := e.failures, e.cfg
-	p.topicCfgs[topic] = e
-	p.topicCfgMu.Unlock()
-
-	sdk.Logger(ctx).Warn().Err(err).Str("topic", topic).
-		Int(MetricRefreshFailures, failures).
-		Msg("refreshing the destination topic configuration failed; keeping the last good configuration")
-
-	// Invariant 3: the last good configuration is only trusted for a bounded
-	// number of failed refreshes.
-	// guard: mirror-refresh-failure-budget tests=^TestTopicConfig_RefreshFailureBudget$
-	if failures >= p.refreshMaxFailures {
-		return topicConfig{}, fmt.Errorf("%w: %d consecutive failed refreshes of the configuration of topic %q "+
-			"(config path: mirror); last error: %v", ErrCodeTopicConfigUnreadable, failures, topic, err)
-	}
-	return keep, nil
+	p.storeTopicConfig(topic, cfg)
+	return cfg, nil
 }
 
 func (p *FranzProducer) storeTopicConfig(topic string, cfg topicConfig) {
@@ -530,14 +502,29 @@ func (p *FranzProducer) noteUncheckedTopicConfig(ctx context.Context, topic stri
 			"acknowledging them")
 }
 
-// recordSizeEstimate is a conservative estimate of the uncompressed size of a
-// record in a batch: key, value, each header's key and value plus 16 bytes of
-// framing, and 64 bytes of record and batch overhead. The exact framing was not
-// measured.
+// Upper bounds on Kafka's record batch v2 framing, so the estimate never
+// undercounts what the broker measures against max.message.bytes.
+//
+// A batch is a 61 byte header plus records. A record is: its length (varint,
+// at most 5 bytes), attributes (1), timestamp delta (varlong, at most 10),
+// offset delta (varint, at most 5), key length (varint, at most 5) and key,
+// value length (at most 5) and value, header count (at most 5), then per header
+// a key length (at most 5) and key and a value length (at most 5) and value.
+// The mirror writes every record in a batch of its own at worst, so the
+// estimate charges the whole batch header to each record.
+const (
+	batchHeaderBytes  = 61
+	recordFramingMax  = 5 + 1 + 10 + 5 + 5 + 5 + 5
+	headerFramingMax  = 5 + 5
+	recordOverheadMax = batchHeaderBytes + recordFramingMax
+)
+
+// recordSizeEstimate is an upper bound of the encoded size of a record in a
+// batch of its own, before compression. See the framing constants.
 func recordSizeEstimate(key, value []byte, headers []kgo.RecordHeader) int64 {
-	n := int64(len(key)) + int64(len(value)) + 64
+	n := int64(recordOverheadMax) + int64(len(key)) + int64(len(value))
 	for _, h := range headers {
-		n += int64(len(h.Key)) + int64(len(h.Value)) + 16
+		n += headerFramingMax + int64(len(h.Key)) + int64(len(h.Value))
 	}
 	return n
 }

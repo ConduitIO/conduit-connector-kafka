@@ -61,13 +61,16 @@ type FranzProducer struct {
 	now                       func() time.Time
 	allowUncheckedTopicConfig bool
 	refreshInterval           time.Duration
-	refreshMaxFailures        int
 	batchBytes                int32
 	partitionWait             time.Duration
-	maxMessageBytesOverride   int32
-	topicCfgMu                sync.Mutex
-	topicCfgs                 map[string]cachedTopicConfig
-	uncheckedWarned           map[string]time.Time
+	// clientKnowsPartition and forceRefresh are the client probes behind
+	// waitForClientPartition; nil means the real client.
+	clientKnowsPartition    func(topic string, partition int32) bool
+	forceRefresh            func()
+	maxMessageBytesOverride int32
+	topicCfgMu              sync.Mutex
+	topicCfgs               map[string]cachedTopicConfig
+	uncheckedWarned         map[string]time.Time
 
 	// partitions caches the destination partition count per topic in mirror
 	// mode (see checkMirrorPartition). Guarded by partitionsMu.
@@ -159,7 +162,6 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 		now:                       time.Now,
 		allowUncheckedTopicConfig: cfg.AllowUncheckedTopicConfig,
 		refreshInterval:           cfg.TopicConfigRefreshInterval,
-		refreshMaxFailures:        cfg.TopicConfigRefreshMaxFailures,
 		batchBytes:                cfg.BatchBytes,
 		maxMessageBytesOverride:   cfg.MaxMessageBytesOverride,
 		topicCfgs:                 make(map[string]cachedTopicConfig),
@@ -265,11 +267,27 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		return 0, fmt.Errorf("%w: the producer is closed after a produce timeout", errProducerPoisoned)
 	}
 
+	// Invariant 7: one deadline, computed once here, covers everything this call
+	// does: preparing every record (topic config and metadata reads, the
+	// partition wait of a grown topic), the enqueue loop, and the wait for
+	// confirmation. Each of those waits derives from it, so a batch of N records
+	// never takes N times a per-record wait. It never reads Record.Timestamp.
+	deadline := time.Now().Add(p.produceTimeout)
+	callCtx, cancelCall := context.WithDeadline(ctx, deadline)
+	defer cancelCall()
+
 	prepared := make([]*kgo.Record, len(records))
 	for i, r := range records {
-		rec, err := p.prepareRecord(ctx, r)
+		rec, err := p.prepareRecord(callCtx, r)
 		if err != nil {
-			return i, fmt.Errorf("failed to prepare record: %w", err)
+			// Invariant 1: nothing has been enqueued yet, so none of the
+			// records is written. Returning i would make the SDK ack
+			// records[:i], which never reached Kafka.
+			if callCtx.Err() != nil && ctx.Err() == nil {
+				err = fmt.Errorf("%w: preparing record %d did not finish within produceTimeout (%s): %v",
+					ErrCodeProduceTimeout, i, p.produceTimeout, err)
+			}
+			return 0, fmt.Errorf("failed to prepare record %d: %w", i, err)
 		}
 		prepared[i] = rec
 	}
@@ -279,14 +297,7 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		results[i] = errNotResolved
 	}
 
-	// Invariant 7: one deadline covers the enqueue loop as well as the wait.
-	// Client.Produce blocks while the client buffer is full (a dead broker, a
-	// stalled partition), and only the context it is given bounds that, so
-	// without this a Write could stall past produceTimeout with nothing to end
-	// it. The deadline never reads Record.Timestamp.
-	deadline := time.Now().Add(p.produceTimeout)
-	enqueueCtx, cancelEnqueue := context.WithDeadline(ctx, deadline)
-	defer cancelEnqueue()
+	enqueueCtx := callCtx
 
 	var wg csync.WaitGroup
 	for i, rec := range prepared {
@@ -406,9 +417,11 @@ func (p *FranzProducer) recordPostEnqueueError(ctx context.Context, r *kgo.Recor
 	topic, partition := "", int32(0)
 	if r != nil {
 		topic, partition = r.Topic, r.Partition
-		if errors.Is(err, kerr.InvalidTimestamp) {
-			// The topic's timestamp configuration changed under us: read it
-			// again before the next record instead of waiting for the interval.
+		if errors.Is(err, kerr.InvalidTimestamp) || errors.Is(err, kerr.MessageTooLarge) {
+			// The topic's timestamp or size configuration changed under us (or
+			// our estimate was wrong): the cached configuration is no longer
+			// trusted. The next record reads it again and fails closed if it
+			// cannot, instead of waiting for the interval.
 			p.invalidateTopicConfig(topic)
 		}
 	}
@@ -510,6 +523,17 @@ func (p *FranzProducer) checkMirrorPartition(ctx context.Context, r opencdc.Reco
 	return nil
 }
 
+// knowsPartition reports whether the client has loaded the partition.
+// PartitionLeader reports a partition the client has not loaded as leader -1
+// with a nil error.
+func (p *FranzProducer) knowsPartition(topic string, partition int32) bool {
+	if p.clientKnowsPartition != nil {
+		return p.clientKnowsPartition(topic, partition)
+	}
+	leader, _, err := p.client.PartitionLeader(topic, partition)
+	return err == nil && leader >= 0
+}
+
 // partitionWait bounds waitForClientPartition.
 const partitionWait = 10 * time.Second
 
@@ -523,10 +547,12 @@ func (p *FranzProducer) waitForClientPartition(ctx context.Context, topic string
 	}
 	deadline := time.Now().Add(wait)
 	for {
-		p.client.ForceMetadataRefresh()
-		// PartitionLeader reports a partition the client has not loaded as
-		// leader -1 with a nil error.
-		if leader, _, err := p.client.PartitionLeader(topic, partition); err == nil && leader >= 0 {
+		if p.forceRefresh != nil {
+			p.forceRefresh()
+		} else {
+			p.client.ForceMetadataRefresh()
+		}
+		if p.knowsPartition(topic, partition) {
 			return nil
 		}
 		if time.Now().After(deadline) {
