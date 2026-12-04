@@ -36,6 +36,7 @@ var (
 	ErrCodePartitionOutOfRange       = errors.New("KAFKA_PARTITION_OUT_OF_RANGE")
 	ErrCodePartitionCountMismatch    = errors.New("KAFKA_PARTITION_COUNT_MISMATCH")
 	ErrCodeDestinationTopicMissing   = errors.New("KAFKA_DESTINATION_TOPIC_MISSING")
+	ErrCodeDestinationTopicRecreated = errors.New("KAFKA_DESTINATION_TOPIC_RECREATED")
 	ErrCodeHeadersInvalid            = errors.New("KAFKA_HEADERS_INVALID")
 	ErrCodeHeadersMissing            = errors.New("KAFKA_HEADERS_MISSING")
 	ErrCodeTimestampInvalid          = errors.New("KAFKA_TIMESTAMP_INVALID")

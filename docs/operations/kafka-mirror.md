@@ -88,3 +88,32 @@ before any is enqueued). The engine recovers and retries; a code that does not h
   still retains, and restart. If the source has already expired records the destination held, a full re-seed is
   not possible: choose between keeping the out-of-order partition (consumers must tolerate it) and re-seeding what
   is left.
+
+## External-state catalogue
+
+What can happen to the systems behind a mirror while Conduit is not looking, what the connector does, and the test
+that pins it. "Runs" lists where the test runs (Apache Kafka and Redpanda in CI, `kfake` in-process, or unit).
+
+| What happens | What the connector does | Test | Runs |
+| --- | --- | --- | --- |
+| Destination retention shorter than a record's age | Refuses the record (`KAFKA_TIMESTAMP_OLDER_THAN_RETENTION`), writes nothing | `TestMirror_Integration_RetentionShorterThanRecordAgeIsRefused` | Kafka, Redpanda |
+| Destination topic is `LogAppendTime` | Refuses the record (`KAFKA_TIMESTAMP_TYPE_LOG_APPEND`) | `TestMirror_Integration_LogAppendTimeTopicIsRefused` | Kafka, Redpanda |
+| Destination topic dropped and created again while running | Within one `topicConfigRefreshInterval` (default 5m) records still go to the new topic; after it the change is noticed and every record is refused (`KAFKA_DESTINATION_TOPIC_RECREATED`) until the pipeline is restarted. Two detectors: the topic ID (Apache Kafka; Redpanda v25.1.5 reports none) and the end offsets, which end below what this pipeline already wrote (any broker). A topic recreated and refilled past what was written is missed by the second. A restart accepts the new, partial topic as the baseline: re-seed instead if the destination must hold everything | `TestMirror_Integration_RecreatedDestinationTopicIsRefused`, `TestMirror_DestinationTopicRecreatedIsRefused`, `TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs` | Kafka, Redpanda, unit |
+| Destination topic dropped, not yet created again | A produce error `UNKNOWN_TOPIC_OR_PARTITION` drops the cached partition count and topic config; the next record fails `KAFKA_DESTINATION_TOPIC_MISSING` | `TestMirror_PartitionCountCacheExpires` | kfake |
+| Destination topic grown or shrunk | The cached count expires after one interval; a record for a partition that no longer exists is refused (`KAFKA_PARTITION_OUT_OF_RANGE`) | `TestMirror_PartitionCountCacheExpires`, `TestFranzProducer_Mirror_GrownTopic` | kfake |
+| `retention.ms`, timestamp type or size limit changed | Seen within one interval, or at once after a broker `INVALID_TIMESTAMP` or `MESSAGE_TOO_LARGE`; an unreadable config refuses | `TestTopicConfig_NoStaleConfigServed`, `TestMirror_MessageTooLargeInvalidatesTheTopicConfig` | unit |
+| `DESCRIBE_CONFIGS` denied by an ACL | Refuses (`KAFKA_TOPIC_CONFIG_UNREADABLE`) | `TestMirrorRefusesWhenDescribeConfigsDenied` (constructed errors) | unit. The real-broker test is skipped: the test brokers have no authorizer |
+| Destination broker unreachable or paused mid-batch | `KAFKA_PRODUCE_TIMEOUT`, producer closed, unconfirmed records nacked, none acked; reported-error records may still land: duplicates, no loss | `TestFranzProducer_Mirror_EnqueueBoundedByProduceTimeout`, the bounded-wait tests | kfake |
+| Destination leader failover mid-batch | Same as an error after enqueue: the batch is nacked and redelivered, per-partition order may be voided (`kafka_destination_post_enqueue_errors_total`). **Not tested against a real multi-broker cluster** | none | gap |
+| Source topic dropped and created again under a committed group offset | **Not detected.** The source reads on from the committed offset or, if it is out of range, from the consumer's reset position, so records can be skipped without an error | none | **open gap**, see below |
+| Source consumer-group offsets reset by an operator | **Not detected**: records are re-read (duplicates) or skipped, as the operator chose | none | **open gap**, see below |
+
+Open gaps, for a decision. Two source-side cases are not detected and not tested: a source topic recreated under a
+committed offset, and a consumer group reset by an operator. The source consumes with a consumer group and, when its
+committed offset is missing or out of range, resets to the end of the partition (`readFromBeginning: false`, the
+default) or to the start (`true`). With `true` I expect records to be re-read (duplicates, not loss) and with `false`
+records produced before the source restarts to be skipped, which is what "start at the end" means, but I did not run
+either case against a broker, so both are unverified. Failing closed on an out-of-range committed offset, instead of
+resetting, is a change to the source's start and recovery behaviour, so it needs its own design document; it is not in
+this change. It is not resolved here and the October rules do not let it be documented away: it is reported on the
+PR as open.

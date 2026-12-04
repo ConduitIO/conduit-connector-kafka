@@ -94,7 +94,7 @@ func partitionSeries(ctx context.Context, topic string, partition int32) (string
 var allErrCodes = []error{
 	ErrCodeMirrorAcks, ErrCodeDeliveryTimeoutWithTS, ErrCodeMirrorFormatSet, ErrCodeProduceTimeoutOutOfRange,
 	ErrCodeAllowUncheckedNeedsMirror, ErrCodeRefreshIntervalOutOfRange, ErrCodeMirrorRecoveryUnbounded,
-	ErrCodePartitionInvalid, ErrCodePartitionOutOfRange, ErrCodePartitionCountMismatch, ErrCodeDestinationTopicMissing,
+	ErrCodePartitionInvalid, ErrCodePartitionOutOfRange, ErrCodePartitionCountMismatch, ErrCodeDestinationTopicMissing, ErrCodeDestinationTopicRecreated,
 	ErrCodeHeadersInvalid, ErrCodeHeadersMissing, ErrCodeTimestampInvalid, ErrCodeMirrorPayloadNotRaw,
 	ErrCodeMirrorValueConflict, ErrCodeMirrorValueNullnessUnknwn, ErrCodeMirrorKeyConflict,
 	ErrCodeMirrorKeyNullnessUnknown, ErrCodeProduceTimeout, ErrCodeTopicConfigUnreadable,
