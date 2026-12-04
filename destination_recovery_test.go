@@ -104,7 +104,7 @@ func TestMirrorTeardownAfterRefusedOpenIsSafe(t *testing.T) {
 	t.Cleanup(c.Close)
 
 	cfg := recoveryTestConfig("10")
-	cfg.Config.Servers = c.ListenAddrs()
+	cfg.Servers = c.ListenAddrs()
 	cfg.BatchBytes = 1000012
 	d := &Destination{config: cfg}
 
