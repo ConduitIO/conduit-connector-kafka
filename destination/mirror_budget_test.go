@@ -466,7 +466,8 @@ func TestMirror_DestinationTopicRecreatedIsRefused(t *testing.T) {
 
 	// A broker that reports no topic IDs (all zeros) is not covered, and does not fail.
 	id = kadm.TopicID{}
-	p2 := &FranzProducer{now: time.Now, refreshInterval: time.Minute, partitions: map[string]int32{}, readMetadata: meta}
+	p2 := &FranzProducer{now: time.Now, refreshInterval: time.Minute, partitions: map[string]int32{}, readMetadata: meta,
+		allowUnverifiableRecreation: true}
 	_, err = p2.destinationPartitionCount(ctx, "dst")
 	is.NoErr(err)
 	id = kadm.TopicID{9}
@@ -537,7 +538,8 @@ func TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs(t *testing.T) {
 	}
 	now := time.Now()
 	p := &FranzProducer{now: func() time.Time { return now }, refreshInterval: time.Minute,
-		partitions: map[string]int32{}, readMetadata: meta, listEndOffsets: listEnds}
+		partitions: map[string]int32{}, readMetadata: meta, listEndOffsets: listEnds,
+		allowUnverifiableRecreation: true} // no topic ID: only the opt-in lets it run
 
 	// Nothing written yet: nothing to compare.
 	_, err := p.destinationPartitionCount(ctx, "dst")
@@ -607,4 +609,63 @@ func TestMirror_ConfirmedOffsetRegressionIsRefused(t *testing.T) {
 	n, werr := p.Produce(context.Background(), []opencdc.Record{{}})
 	is.True(errors.Is(werr, ErrCodeDestinationTopicRecreated))
 	is.Equal(n, 0)
+}
+
+// Invariant 3, decided on capability and never on broker identity: a broker
+// that reports no topic ID for the destination topic cannot show that the topic
+// is the one the pipeline started on, so mirror mode refuses at Open with
+// KAFKA_MIRROR_RECREATION_UNVERIFIABLE unless allowUnverifiableRecreation names
+// the accepted limit. A broker that reports an ID is unaffected by the option.
+func TestMirror_NoTopicIDRefusedUnlessAccepted(t *testing.T) {
+	ctx := context.Background()
+	noID, withID := topicMetadata(kadm.TopicID{}), topicMetadata(kadm.TopicID{7})
+
+	t.Run("no topic ID, no opt-in: refused at Open", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.readMetadata = noID
+		err := p.openMirrorChecks(ctx)
+		is.True(errors.Is(err, ErrCodeMirrorRecreationUnverifiable))
+		is.True(strings.Contains(err.Error(), `"dst"`))                       // names the topic
+		is.True(strings.Contains(err.Error(), "allowUnverifiableRecreation")) // names the way out
+		is.True(strings.Contains(err.Error(), "refilled"))                    // and the reason
+	})
+	t.Run("no topic ID, no opt-in: refused for a templated topic at its first read", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.getTopic = func(opencdc.Record) (string, error) { return "x", nil }
+		p.readMetadata = noID
+		p.partitions = map[string]int32{}
+		is.NoErr(p.openMirrorChecks(ctx)) // nothing to read yet
+		_, err := p.destinationPartitionCount(ctx, "x")
+		is.True(errors.Is(err, ErrCodeMirrorRecreationUnverifiable))
+	})
+	t.Run("no topic ID, opt-in: runs", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.readMetadata = noID
+		p.allowUnverifiableRecreation = true
+		p.partitions = map[string]int32{}
+		is.NoErr(p.openMirrorChecks(ctx))
+		n, err := p.destinationPartitionCount(ctx, "dst")
+		is.NoErr(err)
+		is.Equal(n, int32(1))
+	})
+	t.Run("topic ID: unaffected, with or without the opt-in", func(t *testing.T) {
+		is := is.New(t)
+		for _, optIn := range []bool{false, true} {
+			p := topicConfigProducer(described(nil))
+			p.readMetadata = withID
+			p.allowUnverifiableRecreation = optIn
+			p.partitions = map[string]int32{}
+			is.NoErr(p.openMirrorChecks(ctx))
+			_, err := p.destinationPartitionCount(ctx, "dst")
+			is.NoErr(err)
+		}
+	})
+	t.Run("the option needs mirror", func(t *testing.T) {
+		is := is.New(t)
+		cfg := Config{AllowUnverifiableRecreation: true}
+		is.True(errors.Is(errors.Join(cfg.validateMirror()...), ErrCodeAllowUnverifiableNeedsMirror))
+	})
 }

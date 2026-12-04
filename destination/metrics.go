@@ -93,7 +93,7 @@ func partitionSeries(ctx context.Context, topic string, partition int32) (string
 // allErrCodes lists every stable code, for metricCode.
 var allErrCodes = []error{
 	ErrCodeMirrorAcks, ErrCodeDeliveryTimeoutWithTS, ErrCodeMirrorFormatSet, ErrCodeProduceTimeoutOutOfRange,
-	ErrCodeAllowUncheckedNeedsMirror, ErrCodeRefreshIntervalOutOfRange, ErrCodeMirrorRecoveryUnbounded,
+	ErrCodeAllowUncheckedNeedsMirror, ErrCodeRefreshIntervalOutOfRange, ErrCodeMirrorRecoveryUnbounded, ErrCodeMirrorRecreationUnverifiable, ErrCodeAllowUnverifiableNeedsMirror,
 	ErrCodePartitionInvalid, ErrCodePartitionOutOfRange, ErrCodePartitionCountMismatch, ErrCodeDestinationTopicMissing, ErrCodeDestinationTopicRecreated,
 	ErrCodeHeadersInvalid, ErrCodeHeadersMissing, ErrCodeTimestampInvalid, ErrCodeMirrorPayloadNotRaw,
 	ErrCodeMirrorValueConflict, ErrCodeMirrorValueNullnessUnknwn, ErrCodeMirrorKeyConflict,

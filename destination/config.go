@@ -88,6 +88,18 @@ type Config struct {
 	// message.timestamp.type and the timestamp bounds of every destination
 	// topic are compatible with the age of the records being mirrored.
 	AllowUncheckedTopicConfig bool `json:"allowUncheckedTopicConfig"`
+	// AllowUnverifiableRecreation, valid only with mirror, lets mirror mode run
+	// on a destination topic for which the broker reports no topic ID (a
+	// broker without Metadata v10, for example Redpanda v25.1.5). Without it,
+	// Open refuses with KAFKA_MIRROR_RECREATION_UNVERIFIABLE, because a topic
+	// dropped and created again while the pipeline runs, then refilled by
+	// another producer, cannot be told apart from the original, and the
+	// records mirrored before are lost with no error. With it, a recreate that
+	// only this pipeline refills is still detected (best effort, from the
+	// offsets it saw confirmed), and a warning is logged at start. Setting it
+	// asserts that nothing else drops, recreates and writes to the destination
+	// topic while the pipeline runs.
+	AllowUnverifiableRecreation bool `json:"allowUnverifiableRecreation"`
 	// TopicConfigRefreshInterval is how often the cached destination topic
 	// configuration is read again in mirror mode. Minimum 10s. A configuration
 	// change (an operator lowers retention.ms) is picked up within this
@@ -206,6 +218,10 @@ func (c *Config) validateMirror() []error {
 		if c.AllowUncheckedTopicConfig {
 			errs = append(errs, fmt.Errorf("%w: allowUncheckedTopicConfig requires mirror=true",
 				ErrCodeAllowUncheckedNeedsMirror))
+		}
+		if c.AllowUnverifiableRecreation {
+			errs = append(errs, fmt.Errorf("%w: allowUnverifiableRecreation requires mirror=true",
+				ErrCodeAllowUnverifiableNeedsMirror))
 		}
 		return errs
 	}

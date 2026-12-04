@@ -61,9 +61,12 @@ type FranzProducer struct {
 	describer                 topicConfigReader
 	now                       func() time.Time
 	allowUncheckedTopicConfig bool
-	refreshInterval           time.Duration
-	batchBytes                int32
-	partitionWait             time.Duration
+	// allowUnverifiableRecreation lets mirror mode run on a topic the broker
+	// reports no topic ID for (see checkRecreationVerifiable).
+	allowUnverifiableRecreation bool
+	refreshInterval             time.Duration
+	batchBytes                  int32
+	partitionWait               time.Duration
 	// listEndOffsets reads the end offsets of a topic; nil means the real client.
 	listEndOffsets func(ctx context.Context, topic string) (kadm.ListedOffsets, error)
 	// readMetadata reads a topic's metadata; nil means the real client. A test
@@ -171,23 +174,24 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 	}
 
 	p := &FranzProducer{
-		client:                    cl,
-		keyEncoder:                keyEncoder,
-		getTopic:                  topicFn,
-		defaultTopic:              topic,
-		mirror:                    cfg.Mirror,
-		allowLossyHeaders:         cfg.AllowLossyHeaders,
-		produceTimeout:            cfg.ProduceTimeout,
-		describer:                 kadm.NewClient(cl),
-		now:                       time.Now,
-		allowUncheckedTopicConfig: cfg.AllowUncheckedTopicConfig,
-		refreshInterval:           cfg.TopicConfigRefreshInterval,
-		batchBytes:                cfg.BatchBytes,
-		maxMessageBytesOverride:   cfg.MaxMessageBytesOverride,
-		topicCfgs:                 make(map[string]cachedTopicConfig),
-		uncheckedWarned:           make(map[string]time.Time),
-		partitions:                make(map[string]int32),
-		closed:                    make(chan struct{}),
+		client:                      cl,
+		keyEncoder:                  keyEncoder,
+		getTopic:                    topicFn,
+		defaultTopic:                topic,
+		mirror:                      cfg.Mirror,
+		allowLossyHeaders:           cfg.AllowLossyHeaders,
+		produceTimeout:              cfg.ProduceTimeout,
+		describer:                   kadm.NewClient(cl),
+		now:                         time.Now,
+		allowUncheckedTopicConfig:   cfg.AllowUncheckedTopicConfig,
+		allowUnverifiableRecreation: cfg.AllowUnverifiableRecreation,
+		refreshInterval:             cfg.TopicConfigRefreshInterval,
+		batchBytes:                  cfg.BatchBytes,
+		maxMessageBytesOverride:     cfg.MaxMessageBytesOverride,
+		topicCfgs:                   make(map[string]cachedTopicConfig),
+		uncheckedWarned:             make(map[string]time.Time),
+		partitions:                  make(map[string]int32),
+		closed:                      make(chan struct{}),
 	}
 	if err := p.openMirrorChecks(ctx); err != nil {
 		cl.Close()
@@ -651,7 +655,9 @@ func (p *FranzProducer) invalidatePartitionCount(topic string) {
 	p.partitionsMu.Unlock()
 }
 
-func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string) (int32, error) {
+// readTopicDetail reads the metadata of topic and fails, with a coded error
+// for a missing topic, when it cannot be described.
+func (p *FranzProducer) readTopicDetail(ctx context.Context, topic string) (kadm.TopicDetail, error) {
 	var meta kadm.Metadata
 	var err error
 	if p.readMetadata != nil {
@@ -660,7 +666,7 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 		meta, err = kadm.NewClient(p.client).Metadata(ctx, topic)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("failed to read metadata for topic %q: %w", topic, err)
+		return kadm.TopicDetail{}, fmt.Errorf("failed to read metadata for topic %q: %w", topic, err)
 	}
 	td, ok := meta.Topics[topic]
 	if !ok || td.Err != nil {
@@ -668,9 +674,45 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 			td.Err = kerr.UnknownTopicOrPartition
 		}
 		if errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
-			return 0, fmt.Errorf("%w: topic %q does not exist", ErrCodeDestinationTopicMissing, topic)
+			return kadm.TopicDetail{}, fmt.Errorf("%w: topic %q does not exist", ErrCodeDestinationTopicMissing, topic)
 		}
-		return 0, fmt.Errorf("failed to read metadata for topic %q: %w", topic, td.Err)
+		return kadm.TopicDetail{}, fmt.Errorf("failed to read metadata for topic %q: %w", topic, td.Err)
+	}
+	return td, nil
+}
+
+// checkRecreationVerifiable decides on capability, never on broker identity:
+// whether this broker can tell a topic that was dropped and created again from
+// the one this pipeline started on is whether it reports a topic ID for it
+// (Metadata v10 or later; a broker that does not answers a zero ID).
+//
+// Invariant 3: without a topic ID no signal separates a recreated topic that
+// something else already refilled from a healthy one (the confirmed-offset and
+// end-offset checks see only what this producer wrote), so the records mirrored
+// before the recreate would be lost silently. Mirror mode therefore refuses to
+// run on such a topic unless the operator accepts that limit by name.
+func (p *FranzProducer) checkRecreationVerifiable(topic string, id kadm.TopicID) error {
+	var zero kadm.TopicID
+	// guard: mirror-recreation-unverifiable tests=^TestMirror_NoTopicIDRefusedUnlessAccepted$
+	if id != zero || p.allowUnverifiableRecreation {
+		return nil
+	}
+	return fmt.Errorf("%w: the broker reports no topic ID for %q (Metadata v10 or later is needed), so a topic "+
+		"dropped and created again while the pipeline runs cannot be told apart from the original once something "+
+		"else has refilled it, and the records mirrored before would be lost with no error (config path: "+
+		"allowUnverifiableRecreation). Use a broker that reports topic IDs, or set allowUnverifiableRecreation=true "+
+		"to run anyway: it accepts that a recreated topic refilled by another producer is not detected "+
+		"(a recreate that only this pipeline refills is still detected, best effort)",
+		ErrCodeMirrorRecreationUnverifiable, topic)
+}
+
+func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string) (int32, error) {
+	td, err := p.readTopicDetail(ctx, topic)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.checkRecreationVerifiable(topic, td.ID); err != nil {
+		return 0, err
 	}
 
 	// Invariant 3, for a broker that reports no topic IDs (Redpanda v25.1.5 does
@@ -799,17 +841,17 @@ func (p *FranzProducer) checkNotReset(ctx context.Context, topic string) error {
 	}
 	slices.Sort(partitions)
 	for _, partition := range partitions {
-		max := written[partition]
+		highest := written[partition]
 		end, ok := ends.Lookup(topic, partition)
 		if !ok || end.Err != nil {
 			return fmt.Errorf("failed to read the end offset of topic %q partition %d: %v", topic, partition, end.Err)
 		}
-		if end.Offset < max+1 {
+		if end.Offset < highest+1 {
 			return fmt.Errorf("%w: topic %q partition %d ends at offset %d, but this pipeline already wrote up to "+
 				"offset %d: the topic was dropped and created again, or truncated (config path: mirror). "+
 				"Re-seed it: reset the source consumer group to the earliest retained offset and restart the pipeline, "+
 				"or restart it to accept the new, partial topic",
-				ErrCodeDestinationTopicRecreated, topic, partition, end.Offset, max)
+				ErrCodeDestinationTopicRecreated, topic, partition, end.Offset, highest)
 		}
 	}
 	return nil

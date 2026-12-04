@@ -82,6 +82,17 @@ func topicConfigProducer(r topicConfigReader) *FranzProducer {
 		batchBytes:      1000012,
 		topicCfgs:       map[string]cachedTopicConfig{},
 		uncheckedWarned: map[string]time.Time{},
+		// A broker that reports a topic ID, so the recreation check passes.
+		readMetadata: topicMetadata(kadm.TopicID{1}),
+	}
+}
+
+// topicMetadata answers a metadata read with one partition and the given ID.
+func topicMetadata(id kadm.TopicID) func(context.Context, string) (kadm.Metadata, error) {
+	return func(_ context.Context, topic string) (kadm.Metadata, error) {
+		return kadm.Metadata{Topics: kadm.TopicDetails{topic: {
+			Topic: topic, ID: id, Partitions: kadm.PartitionDetails{0: {}},
+		}}}, nil
 	}
 }
 

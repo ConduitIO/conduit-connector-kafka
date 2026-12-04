@@ -75,6 +75,9 @@ func openMirrorDestination(t *testing.T, topic string, extra map[string]string) 
 		"topicConfigRefreshInterval":            "10s",
 		"conduit.pipeline.maxSameRecordRetries": "10",
 	}
+	for k, v := range unverifiableRecreationOptIn(t) {
+		cfg[k] = v
+	}
 	for k, v := range extra {
 		cfg[k] = v
 	}
@@ -294,6 +297,142 @@ func TestMirror_Integration_RecreatedTopicRefilledByPipelineIsRefused(t *testing
 	// And it keeps failing: the pipeline has to be restarted to accept the topic.
 	_, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), 100)})
 	is.True(errors.Is(err, destination.ErrCodeDestinationTopicRecreated))
+}
+
+// brokerReportsTopicIDs reports whether the test broker answers a topic ID for
+// a topic in its metadata, which is a capability of the broker's Metadata API
+// (v10 or later), not a vendor: the tests below ask it, they never name a
+// broker.
+func brokerReportsTopicIDs(t *testing.T) bool {
+	t.Helper()
+	is := is.New(t)
+	topic := "mirror-capability-" + uuid.NewString()
+	createTopicWithConfig(t, topic, 1, nil)
+	var id kadm.TopicID
+	withAdmin(t, func(adm *kadm.Client) {
+		md, err := adm.Metadata(context.Background(), topic)
+		is.NoErr(err)
+		id = md.Topics[topic].ID
+	})
+	return id != kadm.TopicID{}
+}
+
+// unverifiableRecreationOptIn is the loudly named option a mirror needs on a
+// broker that reports no topic IDs, and nothing on one that does.
+func unverifiableRecreationOptIn(t *testing.T) map[string]string {
+	t.Helper()
+	if brokerReportsTopicIDs(t) {
+		return nil
+	}
+	return map[string]string{"allowUnverifiableRecreation": "true"}
+}
+
+func openMirrorDestinationRaw(t *testing.T, topic string, extra map[string]string) (sdk.Destination, error) {
+	t.Helper()
+	ctx := context.Background()
+	cfg := map[string]string{
+		"servers":                               test.Servers(),
+		"topic":                                 topic,
+		"mirror":                                "true",
+		"acks":                                  "all",
+		"topicConfigRefreshInterval":            "10s",
+		"conduit.pipeline.maxSameRecordRetries": "10",
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	dst := NewDestination()
+	if err := sdk.Util.ParseConfig(ctx, cfg, dst.Config(), Connector.NewSpecification().DestinationParams); err != nil {
+		return nil, err
+	}
+	if err := dst.Open(ctx); err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = dst.Teardown(ctx) })
+	return dst, nil
+}
+
+// A broker that reports no topic ID for the destination topic cannot show that
+// the topic is still the one the pipeline started on, so mirror mode refuses at
+// Open with a coded error, before any record is mirrored (invariant 3).
+func TestMirror_Integration_NoTopicIDsIsRefusedAtOpen(t *testing.T) {
+	if brokerReportsTopicIDs(t) {
+		t.Skip("this broker reports topic IDs; the refusal applies to brokers that do not")
+	}
+	is := is.New(t)
+	topic := "mirror-noid-" + uuid.NewString()
+	createTopicWithConfig(t, topic, 1, map[string]string{"retention.ms": "-1"})
+
+	_, err := openMirrorDestinationRaw(t, topic, nil)
+	is.True(errors.Is(err, destination.ErrCodeMirrorRecreationUnverifiable))
+	t.Logf("refused at Open: %v", err)
+
+	// With the named opt-in it runs and writes.
+	dst, err := openMirrorDestinationRaw(t, topic, map[string]string{"allowUnverifiableRecreation": "true"})
+	is.NoErr(err)
+	n, err := dst.Write(context.Background(), []opencdc.Record{mirrorRecord(topic, 0, time.Now(), 1)})
+	is.NoErr(err)
+	is.Equal(n, 1)
+}
+
+// Where the broker reports topic IDs the option is not needed: Open succeeds
+// without it and the topic ID is the detector.
+func TestMirror_Integration_TopicIDsNeedNoOptIn(t *testing.T) {
+	if !brokerReportsTopicIDs(t) {
+		t.Skip("this broker reports no topic IDs; see TestMirror_Integration_NoTopicIDsIsRefusedAtOpen")
+	}
+	is := is.New(t)
+	topic := "mirror-id-" + uuid.NewString()
+	createTopicWithConfig(t, topic, 1, map[string]string{"retention.ms": "-1"})
+	dst, err := openMirrorDestinationRaw(t, topic, nil)
+	is.NoErr(err)
+	n, err := dst.Write(context.Background(), []opencdc.Record{mirrorRecord(topic, 0, time.Now(), 1)})
+	is.NoErr(err)
+	is.Equal(n, 1)
+}
+
+// KNOWN LIMIT of allowUnverifiableRecreation, kept as an expected failure so it
+// cannot be forgotten (CLAUDE.md, "catalogue external-state failures"). On a
+// broker with no topic IDs, a topic dropped and created again and then filled by
+// ANOTHER producer past what this pipeline wrote looks, to every offset check,
+// like a topic that simply grew: the pipeline's next record gets an offset above
+// its own maximum. The records mirrored before are gone and nothing errors.
+// That is why the option is loudly named and refused by default. The test
+// requires the loss to stay silent; when a detector closes it, the test fails
+// and the refusal can be reconsidered.
+func TestMirror_Integration_PrefilledRecreatedTopicIsAKnownLimit(t *testing.T) {
+	if brokerReportsTopicIDs(t) {
+		t.Skip("this broker reports topic IDs, which detect a recreated topic however it is filled")
+	}
+	is := is.New(t)
+	ctx := context.Background()
+	topic := "mirror-prefill-" + uuid.NewString()
+	createTopicWithConfig(t, topic, 1, map[string]string{"retention.ms": "-1"})
+	dst := openMirrorDestination(t, topic, nil)
+
+	for i := 1; i <= 3; i++ {
+		n, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), i)})
+		is.NoErr(err)
+		is.Equal(n, 1)
+	}
+	recreateTopic(t, topic, 1)
+	// Another producer fills the new topic past the pipeline's last offset.
+	var prefill []*kgo.Record
+	for i := 0; i < 10; i++ {
+		prefill = append(prefill, &kgo.Record{Topic: topic, Partition: 0, Value: []byte("other")})
+	}
+	produceToPartitions(t, test.ServerList(), prefill)
+
+	var detected bool
+	for i := 4; i < 12 && !detected; i++ {
+		_, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), i)})
+		detected = errors.Is(err, destination.ErrCodeDestinationTopicRecreated)
+	}
+	if detected {
+		t.Fatal("the pre-filled recreated topic is now detected: the known limit is closed, " +
+			"revisit allowUnverifiableRecreation and this test")
+	}
+	t.Log("expected failure: the recreated, pre-filled topic went undetected; the 3 records written before are gone")
 }
 
 func ptr(s string) *string { return &s }

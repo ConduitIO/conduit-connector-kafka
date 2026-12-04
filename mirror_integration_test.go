@@ -117,6 +117,9 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 	defer func() { is.NoErr(src.Teardown(ctx)) }()
 
 	dst := NewDestination()
+	for k, v := range unverifiableRecreationOptIn(t) { // needed where the broker reports no topic IDs
+		dstCfg[k] = v
+	}
 	is.NoErr(sdk.Util.ParseConfig(ctx, dstCfg, dst.Config(), Connector.NewSpecification().DestinationParams))
 	is.NoErr(dst.Open(ctx))
 	defer func() { is.NoErr(dst.Teardown(ctx)) }()
@@ -193,6 +196,9 @@ func TestMirror_Integration_PartitionCountMismatch(t *testing.T) {
 	defer func() { is.NoErr(src.Teardown(ctx)) }()
 
 	dst := NewDestination()
+	for k, v := range unverifiableRecreationOptIn(t) { // needed where the broker reports no topic IDs
+		dstCfg[k] = v
+	}
 	is.NoErr(sdk.Util.ParseConfig(ctx, dstCfg, dst.Config(), Connector.NewSpecification().DestinationParams))
 	is.NoErr(dst.Open(ctx))
 	defer func() { is.NoErr(dst.Teardown(ctx)) }()
