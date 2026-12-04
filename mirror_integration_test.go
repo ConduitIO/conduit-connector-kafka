@@ -52,6 +52,13 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 	// mirror mode refuses a record older than retention.ms, and a fixed date
 	// goes stale and starts tripping that check. Millisecond precision, as
 	// Kafka stores it.
+	//
+	// The timestamp must be recent. The broker applies retention.ms (7 days by
+	// default) to the record timestamp, not to its arrival time, so a record
+	// stamped months ago is deleted by the first retention sweep after it is
+	// produced. When a sweep landed between produce and consume, the log start
+	// offset moved to the end offset, the source waited for records that no
+	// longer existed, and the test hung until the 10 minute go test timeout.
 	fixed := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
 	records := []*kgo.Record{
 		{
@@ -115,7 +122,11 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 	defer func() { is.NoErr(dst.Teardown(ctx)) }()
 
 	for range records {
-		rec, err := src.Read(ctx)
+		// Bound the read: a source that is waiting for records that will never
+		// arrive must fail this test, not hang the package.
+		readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		rec, err := src.Read(readCtx)
+		cancel()
 		is.NoErr(err)
 		n, err := dst.Write(ctx, []opencdc.Record{rec})
 		is.NoErr(err)
