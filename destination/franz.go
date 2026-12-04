@@ -294,9 +294,10 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 	for i, r := range records {
 		rec, err := p.prepareRecord(callCtx, r)
 		if err != nil {
-			// Invariant 1: nothing has been enqueued yet, so none of the
-			// records is written. Returning i would make the SDK ack
-			// records[:i], which never reached Kafka.
+			// Invariant 1: nothing has been enqueued yet (every record is
+			// prepared before the first Produce), so none of the records is
+			// written. Returning i would make the SDK ack records[:i], which
+			// never reached Kafka.
 			if callCtx.Err() != nil && ctx.Err() == nil {
 				err = fmt.Errorf("%w: preparing record %d did not finish within produceTimeout (%s): %v",
 					ErrCodeProduceTimeout, i, p.produceTimeout, err)
@@ -305,6 +306,7 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 			if errors.Is(err, ErrCodeProduceTimeout) {
 				metricProduceTimeouts.WithLabelValues(topicLabel(ctx, p.defaultTopic)).Inc()
 			}
+			// guard: mirror-prepare-failure-acks-nothing tests=TestFranzProducer_Mirror_PrepareFailureAcksNothing
 			return 0, fmt.Errorf("failed to prepare record %d: %w", i, err)
 		}
 		prepared[i] = rec

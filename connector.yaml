@@ -119,6 +119,11 @@ specification:
       have it. `acks: one` acknowledges after the leader alone has it, and a leader
       failure can lose acknowledged records; `acks: none` acknowledges without any
       confirmation. Only `acks: all` keeps the at-least-once guarantee.
+    - **`acks: none` is unsafe.** The producer does not wait for the broker, so
+      Conduit acknowledges a record upstream before the broker has it, and a
+      broker error, a leader change or a crash loses it with no error and no
+      redelivery. This breaks Conduit's at-least-once guarantee. It is opt-in and
+      is not a supported delivery mode for data you cannot lose. `mirror` refuses it.
     - **Not idempotent.** A record that is replayed after a crash is written again.
       The idempotent producer (on with `acks: all`) removes duplicates from its own
       retries of a produce request, not from a record sent twice.
@@ -299,7 +304,7 @@ specification:
     metadata, reconnects, and the admin and metadata requests. When TLS is
     enabled, the handshake runs over the connection the host dialer returns.
     Without a host dialer the connector dials directly, as before.
-  version: v0.18.0
+  version: v0.18.1
   author: Meroxa, Inc.
   source:
     parameters:

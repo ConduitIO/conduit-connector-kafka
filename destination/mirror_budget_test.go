@@ -176,11 +176,13 @@ func TestFranzProducer_Mirror_NothingProducedUnderStaleConfig(t *testing.T) {
 	is.Equal(n, 0)
 }
 
-// TestFranzProducer_Mirror_PrepareFailureAcksNothing (Invariant 1): records are
+// TestFranzProducer_Mirror_PrepareFailureAcksNothing_WithClient (Invariant 1,
+// the same property as main's test in franz_mirror_prepare_test.go, here with a
+// real client and the topic-config path in place): records are
 // prepared before any is enqueued, so a failure at record i means none of them
 // was written. Returning i would make the SDK ack records[:i] that never
 // reached Kafka.
-func TestFranzProducer_Mirror_PrepareFailureAcksNothing(t *testing.T) {
+func TestFranzProducer_Mirror_PrepareFailureAcksNothing_WithClient(t *testing.T) {
 	is := is.New(t)
 	p, _ := newLingerProducer(t, true, 1<<20)
 	recs := lingerRecords(3, true)
