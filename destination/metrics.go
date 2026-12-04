@@ -15,9 +15,11 @@
 package destination
 
 import (
+	"context"
 	"errors"
 	"strconv"
 
+	"github.com/conduitio/conduit-connector-kafka/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -65,6 +67,28 @@ var (
 
 // labelTopic is the topic label of the metrics above.
 const labelTopic = "topic"
+
+// Topic names can come from record data (a templated topic), and the default
+// registry never forgets a series, so the distinct topic and (topic, partition)
+// values reported are bounded per process: past the budget they are reported as
+// "_other". A var, so a test can use a small or fresh budget.
+var (
+	topicLabels     = common.NewLabelBudget("topic", common.DefaultMetricLabelBudget)
+	partitionLabels = common.NewLabelBudget("topic_partition", 4*common.DefaultMetricLabelBudget)
+)
+
+func topicLabel(ctx context.Context, topic string) string { return topicLabels.Value(ctx, topic) }
+
+// partitionSeries returns the topic and partition labels of a post-enqueue error
+// series: the topic label as above, and the partition collapsed to "_other" once
+// the number of distinct (topic, partition) pairs passes its budget.
+func partitionSeries(ctx context.Context, topic string, partition int32) (string, string) {
+	t := topicLabel(ctx, topic)
+	if partitionLabels.Value(ctx, t+"/"+partitionLabel(partition)) == common.OtherLabel {
+		return t, common.OtherLabel
+	}
+	return t, partitionLabel(partition)
+}
 
 // allErrCodes lists every stable code, for metricCode.
 var allErrCodes = []error{

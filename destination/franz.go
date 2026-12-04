@@ -289,7 +289,7 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 			}
 			metricRecordFailures.WithLabelValues(metricCode(err)).Inc()
 			if errors.Is(err, ErrCodeProduceTimeout) {
-				metricProduceTimeouts.WithLabelValues(p.defaultTopic).Inc()
+				metricProduceTimeouts.WithLabelValues(topicLabel(ctx, p.defaultTopic)).Inc()
 			}
 			return 0, fmt.Errorf("failed to prepare record %d: %w", i, err)
 		}
@@ -342,14 +342,14 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		// times out, nothing is read and every record is nacked.
 		if err := wg.WaitTimeout(context.Background(), settleTimeout); err == nil {
 			n := firstNotConfirmed(results)
-			p.countConfirmed(prepared, results)
-			return n, p.produceWaitError(waitErr)
+			p.countConfirmed(ctx, prepared, results)
+			return n, p.produceWaitError(ctx, waitErr)
 		}
-		return 0, p.produceWaitError(waitErr)
+		return 0, p.produceWaitError(ctx, waitErr)
 	}
 
 	n := firstNotConfirmed(results)
-	p.countConfirmed(prepared, results)
+	p.countConfirmed(ctx, prepared, results)
 	if n < len(results) {
 		return n, fmt.Errorf("failed to produce record %d: %w", n, results[n])
 	}
@@ -394,19 +394,19 @@ func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup, deadline 
 }
 
 // countConfirmed counts the records whose promise resolved with nil.
-func (p *FranzProducer) countConfirmed(prepared []*kgo.Record, results []error) {
+func (p *FranzProducer) countConfirmed(ctx context.Context, prepared []*kgo.Record, results []error) {
 	for i, err := range results {
 		if err == nil {
-			metricMirrorRecords.WithLabelValues(prepared[i].Topic).Inc()
+			metricMirrorRecords.WithLabelValues(topicLabel(ctx, prepared[i].Topic)).Inc()
 		}
 	}
 }
 
-func (p *FranzProducer) produceWaitError(waitErr error) error {
+func (p *FranzProducer) produceWaitError(ctx context.Context, waitErr error) error {
 	if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
 		return fmt.Errorf("produce wait canceled: %w", waitErr)
 	}
-	metricProduceTimeouts.WithLabelValues(p.defaultTopic).Inc()
+	metricProduceTimeouts.WithLabelValues(topicLabel(ctx, p.defaultTopic)).Inc()
 	return fmt.Errorf("%w: %v", ErrCodeProduceTimeout, waitErr)
 }
 
@@ -433,7 +433,8 @@ func (p *FranzProducer) recordPostEnqueueError(ctx context.Context, r *kgo.Recor
 	topic, partition := "", int32(0)
 	if r != nil {
 		topic, partition = r.Topic, r.Partition
-		metricPostEnqueueErrors.WithLabelValues(topic, partitionLabel(partition)).Inc()
+		t, part := partitionSeries(ctx, topic, partition)
+		metricPostEnqueueErrors.WithLabelValues(t, part).Inc()
 		if errors.Is(err, kerr.InvalidTimestamp) || errors.Is(err, kerr.MessageTooLarge) {
 			// The topic's timestamp or size configuration changed under us (or
 			// our estimate was wrong): the cached configuration is no longer
@@ -493,7 +494,7 @@ func (p *FranzProducer) prepareMirrorRecord(ctx context.Context, r opencdc.Recor
 	}
 
 	if _, ok := r.Metadata[mirror.Headers]; !ok && p.allowLossyHeaders {
-		metricLossyHeaderFallback.WithLabelValues(rec.Topic).Inc()
+		metricLossyHeaderFallback.WithLabelValues(topicLabel(ctx, rec.Topic)).Inc()
 	}
 	if err := p.checkMirrorPartition(ctx, r, rec.Topic, rec.Partition); err != nil {
 		return nil, err

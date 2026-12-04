@@ -17,12 +17,15 @@ package destination
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-kafka/common"
 	"github.com/conduitio/conduit-connector-kafka/mirror"
 	"github.com/matryer/is"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -120,4 +123,59 @@ func TestMetrics_ProduceCountsConfirmedAndFailedRecords(t *testing.T) {
 	is.Equal(n, 0)
 	is.Equal(testutil.ToFloat64(failed)-f0, 1.0)
 	is.Equal(testutil.ToFloat64(confirmed)-c0, 3.0) // nothing from the failed batch was counted
+}
+
+// Topic names can come from record data. Feeding 10k distinct topics through
+// the real code paths that label a metric must leave the series count bounded
+// by the label budget, with the overflow reported as "_other".
+func TestMetrics_TopicCardinalityIsBounded(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	oldT, oldP := topicLabels, partitionLabels
+	topicLabels = common.NewLabelBudget("topic", 256)
+	partitionLabels = common.NewLabelBudget("topic_partition", 1024)
+	t.Cleanup(func() { topicLabels, partitionLabels = oldT, oldP })
+
+	vecs := map[string]interface {
+		prometheus.Collector
+	}{
+		"mirror records":   metricMirrorRecords,
+		"lossy headers":    metricLossyHeaderFallback,
+		"refresh failures": metricRefreshFailures,
+		"unchecked":        metricUncheckedTopicConfig,
+		"produce timeouts": metricProduceTimeouts,
+		"post-enqueue":     metricPostEnqueueErrors,
+	}
+	before := map[string]int{}
+	for name, v := range vecs {
+		before[name] = testutil.CollectAndCount(v)
+	}
+
+	p := topicConfigProducer(described(nil))
+	p.allowLossyHeaders = true
+	for i := 0; i < 10000; i++ {
+		topic := fmt.Sprintf("tenant-%d", i)
+		rec := &kgo.Record{Topic: topic, Partition: int32(i % 3)}
+
+		p.countConfirmed(ctx, []*kgo.Record{rec}, []error{nil})                          // mirror records
+		p.recordPostEnqueueError(ctx, rec, errors.New("boom"))                           // post-enqueue, with partition
+		p.noteUncheckedTopicConfig(ctx, topic)                                           // unchecked gauge
+		metricLossyHeaderFallback.WithLabelValues(topicLabel(ctx, topic)).Inc()          // lossy headers (call-site form)
+		metricProduceTimeouts.WithLabelValues(topicLabel(ctx, topic)).Inc()              // produce timeouts
+		metricRefreshFailures.WithLabelValues(topicLabel(ctx, topic), "transient").Inc() // refresh failures
+	}
+
+	for name, v := range vecs {
+		added := testutil.CollectAndCount(v) - before[name]
+		limit := 256 + 1 // distinct topics plus "_other"
+		if name == "post-enqueue" {
+			limit = 1024 + 3 // distinct (topic, partition) pairs plus "_other" per partition label
+		}
+		if added > limit {
+			t.Errorf("%s: %d new series for 10000 distinct topics, want at most %d", name, added, limit)
+		}
+	}
+	// The overflow landed in "_other", not nowhere.
+	is.True(testutil.ToFloat64(metricMirrorRecords.WithLabelValues(common.OtherLabel)) >= 10000-256)
+	is.Equal(topicLabels.Len(), 256)
 }

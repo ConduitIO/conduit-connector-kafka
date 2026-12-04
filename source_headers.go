@@ -20,6 +20,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/conduitio/conduit-connector-kafka/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
@@ -50,8 +51,12 @@ const (
 	MetricMirrorLegacyHeaderOmitted = "kafka_source_legacy_header_omitted_total"
 )
 
-// metricLabelTopic is the topic label of the source metrics.
+// metricLabelTopic is the topic label of the source metrics. The topics of a
+// source are static literals, but the label is bounded like the destination's
+// all the same, so no metric of this connector can grow without limit.
 const metricLabelTopic = "topic"
+
+var metricTopicLabels = common.NewLabelBudget("topic", common.DefaultMetricLabelBudget)
 
 // metricLegacyHeaderOmitted is the Prometheus form of
 // MetricMirrorLegacyHeaderOmitted. It is registered on
@@ -185,7 +190,7 @@ type mirrorHeaderOmittedTracker struct {
 }
 
 func (t *mirrorHeaderOmittedTracker) record(ctx context.Context, rec *source.Record, key string, keyOK bool) {
-	metricLegacyHeaderOmitted.WithLabelValues(rec.Topic).Inc()
+	metricLegacyHeaderOmitted.WithLabelValues(metricTopicLabels.Value(ctx, rec.Topic)).Inc()
 	t.mu.Lock()
 	t.total++
 	total := t.total
