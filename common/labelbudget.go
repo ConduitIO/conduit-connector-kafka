@@ -36,7 +36,7 @@ const DefaultMetricLabelBudget = 256
 // time that happens it is logged once (the same shape as maxWarnedHeaderKeys in
 // the source). Values already admitted keep their own series.
 type LabelBudget struct {
-	name string
+	name  string
 	limit int
 
 	mu     sync.Mutex
