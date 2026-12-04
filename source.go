@@ -74,6 +74,13 @@ type Source struct {
 	// kafka.partitions. Reads are serialized (one read goroutine calls either
 	// Read or ReadN), so it needs no lock.
 	partitionCounts map[string]int32
+	// topicIDs maps topic to the broker's topic ID as of Open, stamped into
+	// every position so the next Open can tell a recreated topic.
+	topicIDs map[string]string
+	// delivered is, per topic, the last offset delivered from every
+	// partition, written into every position (Position.Offsets). Like
+	// partitionCounts it is touched only by the one read goroutine.
+	delivered map[string][]int64
 }
 
 func NewSource() sdk.Source {
@@ -116,12 +123,14 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) error {
 		return fmt.Errorf("failed to dial broker: %w", err)
 	}
 
+	var storedPos *source.Position
 	if sdkPos != nil {
 		// update group ID in the config
 		p, err := source.ParseSDKPosition(sdkPos)
 		if err != nil {
 			return err
 		}
+		storedPos = &p
 		if s.config.GroupID != "" && s.config.GroupID != p.GroupID {
 			return fmt.Errorf("the old position contains a different consumer group ID than the connector configuration (%q vs %q), please check if the configured group ID changed since the last run", p.GroupID, s.config.GroupID)
 		}
@@ -133,7 +142,18 @@ func (s *Source) Open(ctx context.Context, sdkPos opencdc.Position) error {
 		sdk.Logger(ctx).Info().Str("groupId", s.config.GroupID).Msg("assigning source to new consumer group")
 	}
 
-	s.consumer, err = source.NewFranzConsumer(ctx, s.config)
+	// Invariants 1 to 3: Conduit's stored position, not whatever the broker or
+	// an operator did to the topic or the group meanwhile, decides where this
+	// source resumes. Preflight refuses to continue when they disagree.
+	// guard: source-preflight tests=^(TestSource_Open_RefusesChangedState|TestSource_Integration_ExternalState)
+	baseline, err := source.Preflight(ctx, s.config, storedPos)
+	if err != nil {
+		return err
+	}
+	s.topicIDs = baseline.TopicIDs
+	s.delivered = baseline.Delivered
+
+	s.consumer, err = source.NewFranzConsumer(ctx, s.config, source.WithBaseline(baseline))
 	if err != nil {
 		return fmt.Errorf("failed to create Kafka consumer: %w", err)
 	}
@@ -201,17 +221,57 @@ func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Re
 		s.nonUTF8Headers.observe(ctx, rec, metadata)
 	}
 
+	s.markDelivered(rec)
+
 	return sdk.Util.Source.NewRecordCreate(
 		source.Position{
 			GroupID:   s.config.GroupID,
 			Topic:     rec.Topic,
 			Partition: rec.Partition,
 			Offset:    rec.Offset,
+			Version:   source.PositionVersion,
+			TopicID:   s.topicIDs[rec.Topic],
+			Timestamp: source.PositionTimestamp(rec.Timestamp),
+			// Marshalled right here, before the next record changes it.
+			Offsets: s.delivered,
+			Anchor:  s.anchorFor(rec),
 		}.ToSDKPosition(),
 		metadata,
 		opencdc.RawData(rec.Key),
 		opencdc.RawData(rec.Value),
 	)
+}
+
+// anchorFor returns the last verified record of rec's partition, if the
+// consumer keeps one.
+func (s *Source) anchorFor(rec *source.Record) *source.Anchor {
+	c, ok := s.consumer.(interface {
+		Anchor(topic string, partition int32) (source.Anchor, bool)
+	})
+	if !ok {
+		return nil
+	}
+	a, ok := c.Anchor(rec.Topic, rec.Partition)
+	if !ok {
+		return nil
+	}
+	return &a
+}
+
+// markDelivered records rec as the last delivered record of its partition.
+// Invariant 2: the offsets in a position are those of every record delivered
+// up to and including its own, in the order the acks will arrive.
+func (s *Source) markDelivered(rec *source.Record) {
+	if s.delivered == nil {
+		s.delivered = make(map[string][]int64)
+	}
+	d := s.delivered[rec.Topic]
+	for int(rec.Partition) >= len(d) {
+		d = append(d, source.OffsetUntracked)
+	}
+	// guard: source-delivered-offsets tests=^TestSource_Open_OtherPartitionGroupResetIsRefused$
+	d[rec.Partition] = rec.Offset
+	s.delivered[rec.Topic] = d
 }
 
 func (s *Source) Ack(ctx context.Context, _ opencdc.Position) error {

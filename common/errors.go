@@ -46,3 +46,10 @@ func (e *CodedError) Error() string {
 
 // Unwrap returns the sentinel error this error was created for.
 func (e *CodedError) Unwrap() error { return e.err }
+
+// NewCodedError returns a CodedError that unwraps to sentinel (which may be
+// nil). Use it outside this package, where the unexported field is out of
+// reach.
+func NewCodedError(code, configPath, message, fix string, sentinel error) *CodedError {
+	return &CodedError{Code: code, ConfigPath: configPath, Message: message, Fix: fix, err: sentinel}
+}

@@ -66,6 +66,8 @@ func TestSource_Read(t *testing.T) {
 			Topic:     rec.Topic,
 			Partition: rec.Partition,
 			Offset:    rec.Offset,
+			Version:   source.PositionVersion,
+			Offsets:   map[string][]int64{rec.Topic: {rec.Offset}},
 		}.ToSDKPosition(),
 		Operation: opencdc.OperationCreate,
 		Metadata: map[string]string{
