@@ -116,6 +116,7 @@ var _ Consumer = (*FranzConsumer)(nil)
 type ConsumerOption func(*consumerOptions)
 
 type consumerOptions struct {
+	pinned        bool
 	baseline      Baseline
 	checkInterval time.Duration
 }
@@ -123,7 +124,7 @@ type consumerOptions struct {
 // WithBaseline sets the topic IDs the running consumer compares against, as
 // returned by Preflight.
 func WithBaseline(b Baseline) ConsumerOption {
-	return func(o *consumerOptions) { o.baseline = b }
+	return func(o *consumerOptions) { o.baseline, o.pinned = b, b.Delivered != nil }
 }
 
 // withCheckInterval sets how often the state monitor checks, for tests.
@@ -144,8 +145,32 @@ func NewFranzConsumer(ctx context.Context, cfg Config, copts ...ConsumerOption) 
 		kgo.ConsumeTopics(cfg.Topics...),
 	}...)
 
+	start := kgo.NewOffset().AtStart()
 	if !cfg.ReadFromBeginning {
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+		start = kgo.NewOffset().AtEnd()
+	}
+	if cfg.AllowSourceReset {
+		// The unsafe, previous behaviour: an offset the broker no longer has is
+		// replaced by the end (or, by default, a rewind) without an error.
+		if !cfg.ReadFromBeginning {
+			opts = append(opts, kgo.ConsumeResetOffset(start))
+		}
+	} else {
+		// Invariants 1 to 3: retention (or DeleteRecords, or a truncated log)
+		// can overtake a running consumer; franz-go's default is then to
+		// resume at the log start or end and carry on, which skips records
+		// with no error. NoResetOffset makes it a fetch error instead
+		// (see fetchErr). The start offset is only for partitions the group has
+		// no committed offset for. Preflight pinned the starting offset of every
+		// partition that existed, so those are only partitions created later,
+		// and a record of one must not be skipped: they start at the beginning
+		// of their log, whatever readFromBeginning says about the first run.
+		// guard: source-new-partition-start tests=^TestFranzConsumer_PartitionWithoutCommittedOffsetStartsAtBeginning$
+		if co.pinned {
+			start = kgo.NewOffset().AtStart()
+		}
+		// guard: source-no-reset tests=^(TestFranzConsumer_RetentionOvertakingIsAnError|TestFranzConsumer_Integration_RetentionOvertaking)
+		opts = append(opts, kgo.ConsumeStartOffset(start), kgo.ConsumeResetOffset(kgo.NoResetOffset()))
 	}
 	if cfg.GroupID != "" {
 		opts = append(opts, kgo.DisableAutoCommit()) // TODO research if we need to add OnPartitionsRevoked (see DisableAutoCommit doc)
@@ -181,6 +206,13 @@ func NewFranzConsumer(ctx context.Context, cfg Config, copts ...ConsumerOption) 
 		monitor:              monitor,
 		stopMonitor:          stopMonitor,
 	}, nil
+}
+
+// Anchor returns the last record of a partition that a check verified against
+// the broker, which the source writes into the positions of that partition's
+// records (Position.Anchor).
+func (c *FranzConsumer) Anchor(topic string, partition int32) (Anchor, bool) {
+	return c.monitor.anchor(topic, partition)
 }
 
 // PartitionCount returns the number of partitions in the topic.
@@ -308,6 +340,10 @@ func (c *FranzConsumer) take(fetches kgo.Fetches) {
 	c.iter = fetches.RecordIter()
 	c.acker.Records(fetches.Records()...)
 	c.monitor.observe(fetches)
+	// Before any record of a partition is handed out, check its claim, so its
+	// positions carry an anchor from the first record on.
+	// guard: source-verify-first-claim tests=^TestStateMonitor_RecreatedWhileRunningThenRestart$
+	c.monitor.verifyNew(context.Background())
 }
 
 // fetchErr returns the error to surface for fetches, or nil when the fetch
@@ -322,6 +358,13 @@ func (c *FranzConsumer) fetchErr(ctx context.Context, fetches kgo.Fetches) error
 		return nil
 	}
 	for _, fe := range fetches.Errors() {
+		// guard: source-out-of-range-coded tests=^(TestFranzConsumer_RetentionOvertakingIsAnError|TestFranzConsumer_Integration_RetentionOvertaking)
+		if errors.Is(fe.Err, kerr.OffsetOutOfRange) {
+			return newCodedError(CodeOffsetOutOfRange, "topics",
+				fmt.Sprintf("topic %q partition %d: the broker no longer has the offset the source asked for next: records were deleted (retention or DeleteRecords) before they were read, or the log was truncated", fe.Topic, fe.Partition),
+				fmt.Sprintf("the missing records are gone; to continue from the broker's current log anyway, set %s=true once, otherwise restore them from a backup of the topic, or give the topic a retention longer than the pipeline's worst stall", allowSourceResetPath),
+				fmt.Errorf("%w: %w", ErrOffsetOutOfRange, fe.Err))
+		}
 		if errors.Is(fe.Err, context.Canceled) ||
 			errors.Is(fe.Err, context.DeadlineExceeded) ||
 			errors.Is(fe.Err, kgo.ErrClientClosed) {

@@ -64,7 +64,8 @@ type stateMonitor struct {
 
 	mu sync.Mutex
 	// verified is, per partition, the record the next check compares with the
-	// broker; observed is the newest record fetched.
+	// broker, and whether a check has proven it belongs to the topic as it was;
+	// observed is the newest record fetched.
 	verified map[partitionKey]recordClaim
 	observed map[partitionKey]recordClaim
 	next     int
@@ -77,6 +78,9 @@ type stateMonitor struct {
 type recordClaim struct {
 	offset    int64
 	timestamp int64
+	// proven: a check (or Preflight, for the stored position) compared this
+	// record with the broker and the topic was the one it was read from.
+	proven bool
 }
 
 func newStateMonitor(v verifier, topicIDs map[string]string, interval time.Duration, resumed *Position) *stateMonitor {
@@ -91,9 +95,9 @@ func newStateMonitor(v verifier, topicIDs map[string]string, interval time.Durat
 		fail:      fail,
 	}
 	if resumed != nil {
-		// The stored position passed Preflight, so it is the first claim.
+		// The stored position passed Preflight, which proved its topic.
 		k := partitionKey{resumed.Topic, resumed.Partition}
-		c := recordClaim{offset: resumed.Offset, timestamp: resumed.Timestamp}
+		c := recordClaim{offset: resumed.Offset, timestamp: resumed.Timestamp, proven: true}
 		m.verified[k], m.observed[k] = c, c
 	}
 	return m
@@ -114,11 +118,53 @@ func (m *stateMonitor) observe(fetches kgo.Fetches) {
 			m.observed[k] = c
 			if _, ok := m.verified[k]; !ok {
 				// The first record seen on a partition with no stored
-				// position: Preflight just looked at the topic.
+				// claim. It is nothing a check has compared yet (verifyNew
+				// does, before the next fetch is taken), so positions carry no
+				// anchor for it until then.
 				m.verified[k] = c
 			}
 		}
 	})
+}
+
+// anchor returns the last verified record of a partition, for the positions of
+// its records.
+func (m *stateMonitor) anchor(topic string, partition int32) (Anchor, bool) {
+	if m == nil {
+		return Anchor{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.verified[partitionKey{topic, partition}]
+	if !ok || !c.proven || c.timestamp == 0 {
+		return Anchor{}, false
+	}
+	return Anchor{Offset: c.offset, Timestamp: c.timestamp}, true
+}
+
+// verifyNew checks, now, every partition whose claim no check has proven yet,
+// so the first positions a partition emits already carry an anchor. A check
+// that cannot be answered leaves the claim unproven for the ticker to retry.
+func (m *stateMonitor) verifyNew(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	var keys []partitionKey
+	for k, c := range m.verified {
+		if !c.proven {
+			keys = append(keys, k)
+		}
+	}
+	m.mu.Unlock()
+	if len(keys) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, k := range keys {
+		m.checkKey(ctx, k)
+	}
 }
 
 // Err returns the sticky finding, or nil.
@@ -145,8 +191,8 @@ func (m *stateMonitor) run(ctx context.Context) {
 	}
 }
 
-// check verifies one partition. It is exported to the tests through the
-// package, so they need not wait for the ticker.
+// check verifies one partition: an unproven one first, else the next in
+// rotation.
 func (m *stateMonitor) check(ctx context.Context) {
 	m.mu.Lock()
 	if m.err != nil || len(m.verified) == 0 {
@@ -165,22 +211,49 @@ func (m *stateMonitor) check(ctx context.Context) {
 	})
 	k := keys[m.next%len(keys)]
 	m.next++
-	claim0 := m.verified[k]
-	newest := m.observed[k] // read before the check, see the type's comment
+	for _, c := range keys {
+		if !m.verified[c].proven {
+			k = c
+			break
+		}
+	}
 	m.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(ctx, preflightTimeout)
 	defer cancel()
-	_, err := m.v.identity(ctx, claim{
+	m.checkKey(ctx, k)
+}
+
+func (m *stateMonitor) checkKey(ctx context.Context, k partitionKey) {
+	m.mu.Lock()
+	if m.err != nil {
+		m.mu.Unlock()
+		return
+	}
+	claim0 := m.verified[k]
+	newest := m.observed[k] // read before the check, see the type's comment
+	m.mu.Unlock()
+
+	_, proven, err := m.v.identity(ctx, claim{
 		topic: k.topic, partition: k.partition, offset: claim0.offset,
 		timestamp: claim0.timestamp, topicID: m.topicIDs[k.topic],
+		anchor: Anchor{Offset: claim0.offset, Timestamp: claim0.timestamp},
 	})
 	switch {
 	case err == nil:
 		// guard: source-monitor-claim tests=^TestStateMonitor_ClaimIsNotReplacedByRecordsOfARecreatedTopic$
 		m.mu.Lock()
-		if newest.offset >= m.verified[k].offset {
+		cur := m.verified[k]
+		switch {
+		case proven && newest.offset >= cur.offset:
+			// The claim passed, and the record fetched before the check began
+			// cannot be of a topic created after it (the check would have
+			// failed): it is the next anchor.
+			newest.proven = true
 			m.verified[k] = newest
+		case proven && cur.offset == claim0.offset:
+			cur.proven = true
+			m.verified[k] = cur
 		}
 		m.mu.Unlock()
 	case errors.Is(err, context.Canceled):

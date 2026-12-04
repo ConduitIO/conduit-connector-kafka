@@ -17,6 +17,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/conduitio/conduit-connector-kafka/source"
 	"github.com/conduitio/conduit-connector-kafka/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/goccy/go-json"
 	"github.com/matryer/is"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -107,6 +109,7 @@ func TestSource_Integration_ExternalState(t *testing.T) {
 		e.recreateTopic()
 		e.produce(100, 109)
 
+		lastAcked := pos // what Conduit stores: the last position the source was acknowledged
 		deadline := time.Now().Add(60 * time.Second)
 		var readErr error
 		for readErr == nil && time.Now().Before(deadline) {
@@ -117,9 +120,12 @@ func TestSource_Integration_ExternalState(t *testing.T) {
 			case err == nil:
 				for _, r := range recs {
 					_ = s.Ack(context.Background(), r.Position)
+					lastAcked = r.Position
 				}
 				// A record from the new topic may be in flight before the
-				// monitor's next check; what counts is that the source stops.
+				// monitor's next check; what counts is that the source stops,
+				// and that the restart refuses with the position Conduit would
+				// then hold, which may be made of the new topic's records.
 			case errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "deadline"):
 			default:
 				readErr = err
@@ -129,11 +135,59 @@ func TestSource_Integration_ExternalState(t *testing.T) {
 		t.Logf("read stopped with: %v", readErr)
 		_ = s.Teardown(context.Background())
 
-		_, err = e.open(pos, nil)
-		var ce *common.CodedError
-		is.True(errors.As(err, &ce))
-		is.Equal(ce.Code, source.CodeTopicRecreated)
+		for _, p := range []opencdc.Position{pos, lastAcked} {
+			_, err = e.open(p, nil)
+			var ce *common.CodedError
+			is.True(errors.As(err, &ce))
+			is.Equal(ce.Code, source.CodeTopicRecreated)
+		}
 	})
+}
+
+// TestSource_Integration_ExternalState_Anchor: the position Conduit holds after
+// a topic was recreated under a running source is made of the new topic's
+// records (on Redpanda, which raises no error, and before the monitor's next
+// check). Restarting from it must still be refused.
+func TestSource_Integration_ExternalState_Anchor(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	e := newExtState(t)
+	e.produce(0, 4)
+	s, err := e.open(nil, nil)
+	is.NoErr(err)
+	pos := readAck(t, s, 5)
+	p, err := source.ParseSDKPosition(pos)
+	is.NoErr(err)
+	is.True(p.Anchor != nil) // the first records already carry a verified record
+	is.Equal(p.Anchor.Offset, int64(4))
+
+	e.recreateTopic()
+	e.produce(100, 119)
+
+	// Read and acknowledge whatever the new topic serves in the next seconds.
+	lastAcked, delivered := pos, 0
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		recs, err := s.ReadN(ctx, 100)
+		cancel()
+		if err != nil {
+			break
+		}
+		for _, r := range recs {
+			_ = s.Ack(context.Background(), r.Position)
+			lastAcked = r.Position
+			delivered++
+		}
+	}
+	t.Logf("records of the new topic delivered before the source stopped: %d", delivered)
+	_ = s.Teardown(context.Background())
+
+	_, err = e.open(lastAcked, nil)
+	var ce *common.CodedError
+	is.True(errors.As(err, &ce))
+	is.Equal(ce.Code, source.CodeTopicRecreated)
+	t.Logf("restart from the last acknowledged position refused with: %v", err)
 }
 
 // extState is a topic with five records read and acknowledged by a source, and
@@ -248,4 +302,146 @@ func (e *extState) deleteGroup() {
 	for _, r := range resp {
 		is.New(e.t).NoErr(r.Err)
 	}
+}
+
+// newExtStatePartitions is a topic with several partitions, five records in
+// each, read and acknowledged by a first run.
+func newExtStatePartitions(t *testing.T, parts int32) *extState {
+	t.Helper()
+	cfgMap := test.SourceConfigMap(t, false, false)
+	cfgMap["commitOffsetsDelay"] = "1s"
+	cfg := test.ParseConfigMap[source.Config](t, cfgMap)
+	e := &extState{t: t, topic: cfg.Topics[0], cfgMap: cfgMap}
+	adm, closeAdm := e.admin()
+	defer closeAdm()
+	resp, err := adm.CreateTopics(context.Background(), parts, 1, nil, e.topic)
+	is.New(t).NoErr(err)
+	is.New(t).NoErr(resp.Error())
+	t.Cleanup(func() {
+		adm, closeAdm := e.admin()
+		defer closeAdm()
+		_, _ = adm.DeleteTopics(context.Background(), e.topic)
+	})
+	return e
+}
+
+func (e *extState) producePartitions(parts int32, from, n int) {
+	e.t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(test.ServerList()...), kgo.RecordPartitioner(kgo.ManualPartitioner()), kgo.MetadataMinAge(100*time.Millisecond))
+	is.New(e.t).NoErr(err)
+	defer cl.Close()
+	var recs []*kgo.Record
+	for p := int32(0); p < parts; p++ {
+		for i := from; i < from+n; i++ {
+			recs = append(recs, &kgo.Record{Topic: e.topic, Partition: p, Key: []byte(fmt.Sprintf("p%d-%d", p, i)), Value: []byte("v")})
+		}
+	}
+	is.New(e.t).NoErr(cl.ProduceSync(context.Background(), recs...).FirstErr())
+}
+
+func (e *extState) firstRunPartitions(parts int32) opencdc.Position {
+	e.t.Helper()
+	e.producePartitions(parts, 0, 5)
+	s, err := e.open(nil, nil)
+	is.New(e.t).NoErr(err)
+	pos := readAck(e.t, s, int(parts)*5)
+	is.New(e.t).NoErr(s.Teardown(context.Background()))
+	e.pos = pos
+	return pos
+}
+
+// TestSource_Integration_ExternalState_Partitions is the multi-partition part of
+// the catalogue: what was delivered from a partition other than the position's
+// own is in the position, so a group moved on one of those is refused too.
+func TestSource_Integration_ExternalState_Partitions(t *testing.T) {
+	t.Parallel()
+	const parts = 3
+
+	t.Run("group_reset_forward_other_partition", func(t *testing.T) {
+		t.Parallel()
+		is := is.New(t)
+		e := newExtStatePartitions(t, parts)
+		pos := e.firstRunPartitions(parts)
+		p, err := source.ParseSDKPosition(pos)
+		is.NoErr(err)
+		is.Equal(len(p.Offsets[e.topic]), parts)
+
+		other := (p.Partition + 1) % parts
+		e.producePartitions(parts, 5, 10)
+		adm, closeAdm := e.admin()
+		defer closeAdm()
+		offs := kadm.Offsets{}
+		offs.Add(kadm.Offset{Topic: e.topic, Partition: other, At: 15, LeaderEpoch: -1})
+		resp, err := adm.CommitOffsets(context.Background(), p.GroupID, offs)
+		is.NoErr(err)
+		is.NoErr(resp.Error())
+
+		_, err = e.open(pos, nil)
+		var ce *common.CodedError
+		is.True(errors.As(err, &ce))
+		is.Equal(ce.Code, source.CodeGroupOffsetAhead)
+		is.True(strings.Contains(err.Error(), fmt.Sprintf("partition %d", other)))
+		t.Logf("refused with: %v", err)
+
+		s, err := e.open(pos, map[string]string{"allowSourceReset": "true"})
+		is.NoErr(err)
+		is.NoErr(s.Teardown(context.Background()))
+	})
+
+	t.Run("other_partition_group_offset_deleted", func(t *testing.T) {
+		t.Parallel()
+		is := is.New(t)
+		e := newExtStatePartitions(t, parts)
+		pos := e.firstRunPartitions(parts)
+		p, err := source.ParseSDKPosition(pos)
+		is.NoErr(err)
+
+		other := (p.Partition + 1) % parts
+		adm, closeAdm := e.admin()
+		defer closeAdm()
+		resp, err := adm.DeleteOffsets(context.Background(), p.GroupID, kadm.TopicsSet{e.topic: {other: {}}})
+		is.NoErr(err)
+		is.NoErr(resp.Error())
+
+		_, err = e.open(pos, nil)
+		var ce *common.CodedError
+		is.True(errors.As(err, &ce))
+		is.Equal(ce.Code, source.CodeGroupOffsetsMissing)
+	})
+
+	t.Run("upgrade_from_v0_multi_partition", func(t *testing.T) {
+		t.Parallel()
+		is := is.New(t)
+		e := newExtStatePartitions(t, parts)
+		pos := e.firstRunPartitions(parts)
+		p, err := source.ParseSDKPosition(pos)
+		is.NoErr(err)
+		v0, err := json.Marshal(struct {
+			GroupID   string
+			Topic     string
+			Partition int32
+			Offset    int64
+		}{p.GroupID, p.Topic, p.Partition, p.Offset})
+		is.NoErr(err)
+
+		_, err = e.open(v0, nil)
+		var ce *common.CodedError
+		is.True(errors.As(err, &ce))
+		is.Equal(ce.Code, source.CodeTopicIdentityUnproven)
+
+		e.producePartitions(parts, 5, 2)
+		s, err := e.open(v0, map[string]string{"allowSourceReset": "true"})
+		is.NoErr(err)
+		last := readAck(t, s, parts*2)
+		is.NoErr(s.Teardown(context.Background()))
+		got, err := source.ParseSDKPosition(last)
+		is.NoErr(err)
+		for _, d := range got.Offsets[e.topic] {
+			is.Equal(d, int64(6)) // complete again: every partition delivered up to offset 6
+		}
+
+		s, err = e.open(last, nil)
+		is.NoErr(err)
+		is.NoErr(s.Teardown(context.Background()))
+	})
 }

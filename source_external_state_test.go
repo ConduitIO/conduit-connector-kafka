@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,9 +45,11 @@ type srcEnv struct {
 
 const srcEnvTopic = "ext"
 
-func newSrcEnv(t *testing.T) *srcEnv {
+func newSrcEnv(t *testing.T) *srcEnv { return newSrcEnvParts(t, 1) }
+
+func newSrcEnvParts(t *testing.T, parts int32) *srcEnv {
 	t.Helper()
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, srcEnvTopic))
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(parts, srcEnvTopic))
 	is.New(t).NoErr(err)
 	t.Cleanup(cluster.Close)
 	return &srcEnv{t: t, cluster: cluster, cfgMap: map[string]string{
@@ -61,6 +64,24 @@ func (e *srcEnv) admin() (*kadm.Client, func()) {
 	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cluster.ListenAddrs()...))
 	is.New(e.t).NoErr(err)
 	return kadm.NewClient(cl), cl.Close
+}
+
+// producePartitions writes n records to every partition of the topic.
+func (e *srcEnv) producePartitions(parts int32, n int) {
+	e.t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.cluster.ListenAddrs()...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	is.New(e.t).NoErr(err)
+	defer cl.Close()
+	var recs []*kgo.Record
+	for p := int32(0); p < parts; p++ {
+		for i := 0; i < n; i++ {
+			recs = append(recs, &kgo.Record{
+				Topic: srcEnvTopic, Partition: p, Key: []byte(fmt.Sprintf("p%d-%d", p, i)), Value: []byte("v"),
+				Timestamp: time.UnixMilli(2_000_000 + int64(i)*1000),
+			})
+		}
+	}
+	is.New(e.t).NoErr(cl.ProduceSync(context.Background(), recs...).FirstErr())
 }
 
 func (e *srcEnv) produce(from, to int) {
@@ -181,9 +202,10 @@ func TestSource_Open_RefusesChangedState(t *testing.T) {
 	}
 }
 
-// Upgrade: a position written before positions carried a version, topic ID and
-// timestamp must resume, keep its protection from the group and the offsets,
-// and turn into a version 2 position on the next record.
+// Upgrade: a position written before positions carried a version, topic ID,
+// timestamp, anchor and every partition's offsets proves nothing about the
+// topic, so the source refuses once. The waiver adopts the broker's state and
+// the first record after it is a complete position that needs no waiver.
 func TestSource_Open_UpgradeFromVersion0Position(t *testing.T) {
 	is := is.New(t)
 	e := newSrcEnv(t)
@@ -206,7 +228,13 @@ func TestSource_Open_UpgradeFromVersion0Position(t *testing.T) {
 	is.Equal(string(v0), fmt.Sprintf(`{"GroupID":%q,"Topic":%q,"Partition":0,"Offset":4}`, p.GroupID, p.Topic))
 
 	e.produce(5, 6)
-	s, err := e.open(v0, nil)
+	_, err = e.open(v0, nil)
+	var ce *common.CodedError
+	is.True(errors.As(err, &ce))
+	is.Equal(ce.Code, source.CodeTopicIdentityUnproven)
+	t.Logf("refused with: %v", err)
+
+	s, err := e.open(v0, map[string]string{"allowSourceReset": "true"})
 	is.NoErr(err)
 	last := readAck(t, s, 2)
 	is.NoErr(s.Teardown(context.Background()))
@@ -217,17 +245,10 @@ func TestSource_Open_UpgradeFromVersion0Position(t *testing.T) {
 	is.Equal(got.Version, source.PositionVersion)
 	is.Equal(got.TopicID, p.TopicID)
 
-	// And the old position is still protected by what it does carry.
-	adm, closeAdm := e.admin()
-	defer closeAdm()
-	offs := kadm.Offsets{}
-	offs.Add(kadm.Offset{Topic: srcEnvTopic, At: 50, LeaderEpoch: -1})
-	_, err = adm.CommitOffsets(context.Background(), p.GroupID, offs)
+	// The new position is complete: no waiver needed.
+	s, err = e.open(last, nil)
 	is.NoErr(err)
-	_, err = e.open(v0, nil)
-	var ce *common.CodedError
-	is.True(errors.As(err, &ce))
-	is.Equal(ce.Code, source.CodeGroupOffsetAhead)
+	is.NoErr(s.Teardown(context.Background()))
 }
 
 // Downgrade: the newest position, read by the struct the previous release
@@ -245,4 +266,88 @@ func TestSource_PositionIsReadableByThePreviousRelease(t *testing.T) {
 	is.NoErr(json.Unmarshal(pos, &old))
 	is.Equal(old.Topic, srcEnvTopic)
 	is.Equal(old.Offset, int64(4))
+}
+
+// Three partitions, five records each, all read and acknowledged, then a group
+// offset of a partition other than the last record's is moved while stopped.
+func TestSource_Open_OtherPartitionGroupResetIsRefused(t *testing.T) {
+	is := is.New(t)
+	e := newSrcEnvParts(t, 3)
+	e.producePartitions(3, 5)
+	s, err := e.open(nil, nil)
+	is.NoErr(err)
+	pos := readAck(t, s, 15)
+	is.NoErr(s.Teardown(context.Background()))
+
+	p, err := source.ParseSDKPosition(pos)
+	is.NoErr(err)
+	is.Equal(len(p.Offsets[srcEnvTopic]), 3)
+	for _, d := range p.Offsets[srcEnvTopic] {
+		is.Equal(d, int64(4))
+	}
+	// Move the group forward on a partition the last record is not from.
+	other := (p.Partition + 1) % 3
+	e.producePartitions(3, 10)
+	adm, closeAdm := e.admin()
+	defer closeAdm()
+	offs := kadm.Offsets{}
+	offs.Add(kadm.Offset{Topic: srcEnvTopic, Partition: other, At: 15, LeaderEpoch: -1})
+	_, err = adm.CommitOffsets(context.Background(), p.GroupID, offs)
+	is.NoErr(err)
+
+	_, err = e.open(pos, nil)
+	var ce *common.CodedError
+	is.True(errors.As(err, &ce))
+	is.Equal(ce.Code, source.CodeGroupOffsetAhead)
+	is.True(strings.Contains(err.Error(), fmt.Sprintf("partition %d", other)))
+
+	s, err = e.open(pos, map[string]string{"allowSourceReset": "true"})
+	is.NoErr(err)
+	is.NoErr(s.Teardown(context.Background()))
+}
+
+// Upgrade: a position from before positions carried every partition. On a
+// single partition topic it proves everything and resumes; on three partitions
+// it cannot, so it refuses once, and the waiver makes every later position
+// complete.
+func TestSource_Open_UpgradeFromV0MultiPartition(t *testing.T) {
+	is := is.New(t)
+	e := newSrcEnvParts(t, 3)
+	e.producePartitions(3, 5)
+	s, err := e.open(nil, nil)
+	is.NoErr(err)
+	pos := readAck(t, s, 15)
+	is.NoErr(s.Teardown(context.Background()))
+	p, err := source.ParseSDKPosition(pos)
+	is.NoErr(err)
+
+	// Exactly the bytes of a position from before this change.
+	v0, err := json.Marshal(struct {
+		GroupID   string
+		Topic     string
+		Partition int32
+		Offset    int64
+	}{p.GroupID, p.Topic, p.Partition, p.Offset})
+	is.NoErr(err)
+
+	_, err = e.open(v0, nil)
+	var ce *common.CodedError
+	is.True(errors.As(err, &ce))
+	is.Equal(ce.Code, source.CodeTopicIdentityUnproven)
+	t.Logf("refused with: %v", err)
+
+	e.producePartitions(3, 10) // offsets 5 to 14 on every partition... plus the first five again
+	s, err = e.open(v0, map[string]string{"allowSourceReset": "true"})
+	is.NoErr(err)
+	last := readAck(t, s, 3)
+	is.NoErr(s.Teardown(context.Background()))
+	got, err := source.ParseSDKPosition(last)
+	is.NoErr(err)
+	is.Equal(got.Version, source.PositionVersion)
+	is.Equal(len(got.Offsets[srcEnvTopic]), 3)
+
+	// And the next restart, on the new position, passes without the waiver.
+	s, err = e.open(last, nil)
+	is.NoErr(err)
+	is.NoErr(s.Teardown(context.Background()))
 }

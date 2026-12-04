@@ -53,16 +53,23 @@ type Config struct {
 	EmitMirrorMetadata bool `json:"emitMirrorMetadata"`
 	// AllowSourceReset is UNSAFE. On restart the source refuses to continue
 	// when the topic or the consumer group is no longer what Conduit's stored
-	// position was read from: the topic was deleted and created again, the
-	// records after the position were deleted by retention, or the group's
-	// committed offset was deleted or moved ahead of the position (error codes
-	// KAFKA_SOURCE_TOPIC_RECREATED, KAFKA_SOURCE_TOPIC_MISSING,
-	// KAFKA_SOURCE_POSITION_BELOW_LOG_START, KAFKA_SOURCE_GROUP_OFFSETS_MISSING
-	// and KAFKA_SOURCE_GROUP_OFFSET_AHEAD). Setting this to true accepts the
-	// broker's current state instead: the source continues from the group's
-	// committed offset or, with none, from readFromBeginning. Records can be
-	// skipped or delivered a second time. Use it once, for an intended reset,
-	// then remove it.
+	// position was read from, or the position cannot prove it: the topic was
+	// deleted and created again or is gone, the records after the position
+	// were deleted by retention, the group was deleted or its committed
+	// offset moved ahead of the position, or the position was written before
+	// it carried the proof (error codes KAFKA_SOURCE_TOPIC_RECREATED,
+	// KAFKA_SOURCE_TOPIC_MISSING, KAFKA_SOURCE_POSITION_BELOW_LOG_START,
+	// KAFKA_SOURCE_GROUP_OFFSETS_MISSING, KAFKA_SOURCE_GROUP_OFFSET_AHEAD,
+	// KAFKA_SOURCE_TOPIC_IDENTITY_UNPROVEN and
+	// KAFKA_SOURCE_PARTITION_STATE_UNPROVEN). It also lets a running source
+	// continue when the broker no longer has the offset it needs next
+	// (KAFKA_SOURCE_OFFSET_OUT_OF_RANGE). It does not waive
+	// KAFKA_SOURCE_STATE_UNVERIFIABLE: a broker that cannot answer is retried,
+	// not overridden. Setting this to true accepts the broker's current state
+	// instead: the source continues from the group's committed offset or, with
+	// none, from readFromBeginning. Records can be skipped or delivered a second
+	// time. It stays in force for as long as it is set and logs a warning on
+	// every start: use it once, for an intended reset, then remove it.
 	AllowSourceReset bool `json:"allowSourceReset"`
 }
 
