@@ -93,6 +93,12 @@ type Config struct {
 	// change (an operator lowers retention.ms) is picked up within this
 	// interval; records produced in between are not re-checked.
 	TopicConfigRefreshInterval time.Duration `json:"topicConfigRefreshInterval" default:"5m"`
+	// MaxMessageBytesOverride, when non-zero, replaces the destination topic's
+	// max.message.bytes in the record size checks. The default check estimates
+	// the uncompressed size, which is conservative because the broker applies
+	// the limit after compression; raise this when your data compresses well
+	// and let the broker be the judge.
+	MaxMessageBytesOverride int32 `json:"maxMessageBytesOverride" validate:"gt=-1"`
 
 	// RecoveryBound is set by Conduit, never by the user: the value of the
 	// engine setting pipelines.error-recovery.max-same-record-retries for the

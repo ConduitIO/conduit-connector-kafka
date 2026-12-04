@@ -52,8 +52,13 @@ var (
 	ErrCodeTimestampOutOfRange         = errors.New("KAFKA_TIMESTAMP_OUT_OF_RANGE")
 	ErrCodeTimestampOlderThanRetention = errors.New("KAFKA_TIMESTAMP_OLDER_THAN_RETENTION")
 
+	// Record size checks (see topicconfig.go).
+	ErrCodeRecordTooLarge            = errors.New("KAFKA_RECORD_TOO_LARGE")
+	ErrCodeBatchBytesExceedsTopicMax = errors.New("KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX")
+
 	// Metric names. The SDK has no connector metrics API yet, so they are
 	// reported as structured log fields with these names.
 	MetricPostEnqueueErrors    = "kafka_destination_post_enqueue_errors_total"
 	MetricUncheckedTopicConfig = "kafka_destination_unchecked_topic_config"
+	MetricRefreshFailures      = "kafka_destination_topic_config_refresh_failures_total"
 )

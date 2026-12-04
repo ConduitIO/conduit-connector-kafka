@@ -248,6 +248,28 @@ source. Rules and caveats:
   turns every one of these checks off and logs a WARN at start and at each
   refresh: setting it asserts that retention, timestamp type and bounds are
   compatible with the records being mirrored.
+- A cached topic configuration is used only while it is younger than
+  `topicConfigRefreshInterval`. Past that it is read again, and if that
+  fails, for any reason, records fail with `KAFKA_TOPIC_CONFIG_UNREADABLE`
+  until it can be read: the connector never produces under settings it could
+  not verify within the last interval. The failed batch is nacked and the
+  engine's bounded recovery retries it.
+- A record whose estimated size with headers (an upper bound of the encoded
+  record batch v2 size: key, value, headers and the 61 byte batch header and
+  record framing at their widest, uncompressed) exceeds the lower of the topic's
+  `max.message.bytes` and `batchBytes` is refused with
+  `KAFKA_RECORD_TOO_LARGE`; the estimate is conservative because the broker
+  measures after compression, so set `maxMessageBytesOverride` to let the
+  broker judge. A broker `MESSAGE_TOO_LARGE` (or `INVALID_TIMESTAMP`) drops the cached topic
+  configuration, so the next record reads it again and fails if it cannot. A `batchBytes` above the topic limit fails the first record
+  with `KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX`.
+- `produceTimeout` is one deadline for a whole `Write`: preparing the
+  records (topic config and metadata reads), enqueueing them and waiting for
+  confirmation. A full client buffer or an unanswered metadata request ends
+  in `KAFKA_PRODUCE_TIMEOUT`, not a stall, and a batch never takes N times a
+  per-record wait. A record for a partition added after
+  the pipeline started is written once the client learns of the partition
+  (up to 10s), instead of failing.
 
 ## Redpanda
 
@@ -519,6 +541,14 @@ pipelines:
           # Type: bool
           # Required: no
           insecureSkipVerify: "false"
+          # MaxMessageBytesOverride, when non-zero, replaces the destination
+          # topic's max.message.bytes in the record size checks. The default
+          # check estimates the uncompressed size, which is conservative because
+          # the broker applies the limit after compression; raise this when your
+          # data compresses well and let the broker be the judge.
+          # Type: int
+          # Required: no
+          maxMessageBytesOverride: "0"
           # Mirror enables Kafka-to-Kafka mirror mode: it writes the record's
           # key, value, headers, timestamp and partition to Kafka verbatim from
           # the mirror metadata the source emits when its emitMirrorMetadata

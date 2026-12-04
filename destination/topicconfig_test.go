@@ -55,9 +55,10 @@ func described(overrides map[string]string) *fakeReader {
 
 func resourceConfig(topic string, overrides map[string]string) kadm.ResourceConfig {
 	kv := map[string]string{
-		cfgCleanupPolicy: "delete",
-		cfgTimestampType: "CreateTime",
-		cfgRetentionMs:   "-1",
+		cfgCleanupPolicy:   "delete",
+		cfgTimestampType:   "CreateTime",
+		cfgRetentionMs:     "-1",
+		cfgMaxMessageBytes: "1048588",
 	}
 	for k, v := range overrides {
 		kv[k] = v
@@ -78,9 +79,15 @@ func topicConfigProducer(r topicConfigReader) *FranzProducer {
 		describer:       r,
 		now:             func() time.Time { return fixedNow },
 		refreshInterval: 5 * time.Minute,
+		batchBytes:      1000012,
 		topicCfgs:       map[string]cachedTopicConfig{},
 		uncheckedWarned: map[string]time.Time{},
 	}
+}
+
+// tsRec is a minimal record with the given timestamp.
+func tsRec(ts time.Time) *kgo.Record {
+	return &kgo.Record{Timestamp: ts, Key: []byte("k"), Value: []byte("v")}
 }
 
 func TestMirrorOpenRefusesWithoutTopicConfig(t *testing.T) {
@@ -135,7 +142,7 @@ func TestMirrorOpenRefusesWithoutTopicConfig(t *testing.T) {
 		p := topicConfigProducer(r)
 
 		is.NoErr(p.openMirrorChecks(context.Background()))
-		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow))
+		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow)))
 		is.Equal(r.calls, 1) // Open read it, the first record used the cache
 	})
 }
@@ -153,7 +160,7 @@ func TestMirrorRefusesWhenDescribeConfigsDenied(t *testing.T) {
 				return nil, readErr
 			}})
 
-			err := p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow)
+			err := p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow))
 			is.True(errors.Is(err, ErrCodeTopicConfigUnreadable))
 			// The fix names the missing ACL, not a generic read failure.
 			is.True(strings.Contains(err.Error(), "DESCRIBE_CONFIGS"))
@@ -167,7 +174,7 @@ func TestMirrorRefusesWhenDescribeConfigsDenied(t *testing.T) {
 			return nil, denied
 		}})
 		p.allowUncheckedTopicConfig = true
-		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow.Add(-1000*24*time.Hour)))
+		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow.Add(-1000*24*time.Hour))))
 	})
 }
 
@@ -176,14 +183,14 @@ func TestMirrorRefusesLogAppendTimeTopic(t *testing.T) {
 	// Everything else is permissive, so only the timestamp type can refuse.
 	p := topicConfigProducer(described(map[string]string{cfgTimestampType: "LogAppendTime"}))
 
-	err := p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow)
+	err := p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow))
 	is.True(errors.Is(err, ErrCodeTimestampTypeLogAppend))
 	is.True(strings.Contains(err.Error(), `"dst"`))
 	is.True(strings.Contains(err.Error(), cfgTimestampType))
 
 	// CreateTime passes.
 	p = topicConfigProducer(described(nil))
-	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow))
+	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow)))
 }
 
 func TestMirrorRefusesRetentionShorterThanRecordAge(t *testing.T) {
@@ -194,7 +201,7 @@ func TestMirrorRefusesRetentionShorterThanRecordAge(t *testing.T) {
 		is := is.New(t)
 		p := topicConfigProducer(described(map[string]string{cfgRetentionMs: "90000"}))
 
-		err := p.checkMirrorTopicConfig(context.Background(), "dst", oldTS)
+		err := p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(oldTS))
 		is.True(errors.Is(err, ErrCodeTimestampOlderThanRetention))
 		// Topic, key, the value and the fix are named.
 		for _, want := range []string{`"dst"`, cfgRetentionMs, "90000", "raise retention.ms"} {
@@ -205,13 +212,13 @@ func TestMirrorRefusesRetentionShorterThanRecordAge(t *testing.T) {
 	t.Run("a record younger than the retention passes", func(t *testing.T) {
 		is := is.New(t)
 		p := topicConfigProducer(described(map[string]string{cfgRetentionMs: "90000"}))
-		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow.Add(-time.Minute)))
+		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow.Add(-time.Minute))))
 	})
 
 	t.Run("delete,compact applies the retention rule", func(t *testing.T) {
 		is := is.New(t)
 		p := topicConfigProducer(described(map[string]string{cfgCleanupPolicy: "delete,compact", cfgRetentionMs: "90000"}))
-		is.True(errors.Is(p.checkMirrorTopicConfig(context.Background(), "dst", oldTS), ErrCodeTimestampOlderThanRetention))
+		is.True(errors.Is(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(oldTS)), ErrCodeTimestampOlderThanRetention))
 	})
 
 	t.Run("compact only skips it", func(t *testing.T) {
@@ -228,13 +235,13 @@ func TestMirrorRefusesRetentionShorterThanRecordAge(t *testing.T) {
 		p := topicConfigProducer(&fakeReader{reply: func([]string) (kadm.ResourceConfigs, error) {
 			return kadm.ResourceConfigs{rc}, nil
 		}})
-		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", oldTS))
+		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(oldTS)))
 	})
 
 	t.Run("infinite retention passes", func(t *testing.T) {
 		is := is.New(t)
 		p := topicConfigProducer(described(map[string]string{cfgRetentionMs: "-1"}))
-		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", oldTS))
+		is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(oldTS)))
 	})
 
 	t.Run("a delete topic without retention.ms is unreadable", func(t *testing.T) {
@@ -250,7 +257,7 @@ func TestMirrorRefusesRetentionShorterThanRecordAge(t *testing.T) {
 		p := topicConfigProducer(&fakeReader{reply: func([]string) (kadm.ResourceConfigs, error) {
 			return kadm.ResourceConfigs{rc}, nil
 		}})
-		is.True(errors.Is(p.checkMirrorTopicConfig(context.Background(), "dst", oldTS), ErrCodeTopicConfigUnreadable))
+		is.True(errors.Is(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(oldTS)), ErrCodeTopicConfigUnreadable))
 	})
 }
 
@@ -274,7 +281,7 @@ func TestMirrorRefusesTimestampOutsideTopicBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			is := is.New(t)
 			p := topicConfigProducer(described(tc.cfg))
-			err := p.checkMirrorTopicConfig(context.Background(), "dst", tc.ts)
+			err := p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(tc.ts))
 			if !tc.want {
 				is.NoErr(err)
 				return
@@ -354,26 +361,26 @@ func TestTopicConfig_RefreshAndInvalidate(t *testing.T) {
 	p.now = func() time.Time { return now }
 	oldTS := fixedNow.Add(-10 * 24 * time.Hour)
 
-	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", oldTS))
+	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", tsRec(oldTS)))
 	is.Equal(r.calls, 1)
 
 	// The operator lowers retention.ms. Within the interval the change is not
 	// seen (the exposure window the design states).
 	r.reply = described(map[string]string{cfgRetentionMs: "90000"}).reply
 	now = now.Add(4 * time.Minute)
-	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", oldTS))
+	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", tsRec(oldTS)))
 	is.Equal(r.calls, 1)
 
 	// After the interval it is re-read and the record is refused.
 	now = now.Add(2 * time.Minute)
-	is.True(errors.Is(p.checkMirrorTopicConfig(ctx, "dst", oldTS), ErrCodeTimestampOlderThanRetention))
+	is.True(errors.Is(p.checkMirrorTopicConfig(ctx, "dst", tsRec(oldTS)), ErrCodeTimestampOlderThanRetention))
 	is.Equal(r.calls, 2)
 
 	// A broker INVALID_TIMESTAMP marks the cache stale, so the next record
 	// re-reads before the interval is up.
 	r.reply = described(map[string]string{cfgRetentionMs: "-1"}).reply
 	p.invalidateTopicConfig("dst")
-	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", oldTS))
+	is.NoErr(p.checkMirrorTopicConfig(ctx, "dst", tsRec(oldTS)))
 	is.Equal(r.calls, 3)
 }
 
@@ -381,11 +388,11 @@ func TestMirrorRecordPostEnqueueInvalidTimestampInvalidates(t *testing.T) {
 	is := is.New(t)
 	r := described(nil)
 	p := topicConfigProducer(r)
-	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow))
+	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow)))
 	is.Equal(r.calls, 1)
 
 	p.recordPostEnqueueError(context.Background(), &kgo.Record{Topic: "dst"}, kerr.InvalidTimestamp)
-	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", fixedNow))
+	is.NoErr(p.checkMirrorTopicConfig(context.Background(), "dst", tsRec(fixedNow)))
 	is.Equal(r.calls, 2)
 }
 
@@ -415,9 +422,10 @@ func TestPrepareMirrorRecord_ChecksTopicConfig(t *testing.T) {
 func TestParseTopicConfig_MissingOrBadKeysAreUnreadable(t *testing.T) {
 	base := func() map[string]string {
 		return map[string]string{
-			cfgCleanupPolicy: "delete",
-			cfgTimestampType: "CreateTime",
-			cfgRetentionMs:   "-1",
+			cfgCleanupPolicy:   "delete",
+			cfgTimestampType:   "CreateTime",
+			cfgRetentionMs:     "-1",
+			cfgMaxMessageBytes: "1048588",
 		}
 	}
 	toConfigs := func(kv map[string]string) []kadm.Config {
@@ -442,6 +450,8 @@ func TestParseTopicConfig_MissingOrBadKeysAreUnreadable(t *testing.T) {
 		{"non-numeric before.max.ms", func(m map[string]string) { m[cfgBeforeMaxMs] = "soon" }},
 		{"non-numeric after.max.ms", func(m map[string]string) { m[cfgAfterMaxMs] = "soon" }},
 		{"non-numeric difference.max.ms", func(m map[string]string) { m[cfgDifferenceMaxMs] = "soon" }},
+		{"non-numeric max.message.bytes", func(m map[string]string) { m[cfgMaxMessageBytes] = "big" }},
+		{"zero max.message.bytes", func(m map[string]string) { m[cfgMaxMessageBytes] = "0" }},
 		{"a key present with a nil value", func(m map[string]string) { delete(m, cfgTimestampType) }},
 	}
 	for _, tc := range cases {

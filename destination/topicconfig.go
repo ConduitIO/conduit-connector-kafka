@@ -56,6 +56,7 @@ const (
 	cfgBeforeMaxMs     = "message.timestamp.before.max.ms"
 	cfgAfterMaxMs      = "message.timestamp.after.max.ms"
 	cfgDifferenceMaxMs = "message.timestamp.difference.max.ms"
+	cfgMaxMessageBytes = "max.message.bytes"
 
 	timestampTypeLogAppend = "LogAppendTime"
 )
@@ -76,6 +77,8 @@ type topicConfig struct {
 	afterMaxMs       int64
 	differenceMaxMs  int64
 	hasRetentionRule bool // cleanup.policy contains delete
+
+	maxMessageBytes int64
 }
 
 // finite reports whether a Kafka limit is a real bound. Kafka expresses "no
@@ -258,6 +261,16 @@ func parseTopicConfig(topic string, configs []kadm.Config) (topicConfig, error) 
 		c.retentionMs = n
 	}
 
+	v, ok := values[cfgMaxMessageBytes]
+	if !ok {
+		return topicConfig{}, unreadable("the broker did not return %s", cfgMaxMessageBytes)
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return topicConfig{}, unreadable("%s=%q is not a positive number", cfgMaxMessageBytes, v)
+	}
+	c.maxMessageBytes = n
+
 	// The timestamp bounds are optional: Redpanda does not describe them.
 	// Absent means no bound the connector can know about.
 	for _, b := range []struct {
@@ -393,7 +406,8 @@ func (p *FranzProducer) openMirrorChecks(ctx context.Context) error {
 
 // checkMirrorTopicConfig applies the destination topic checks to a record about
 // to be produced to topic with timestamp ts.
-func (p *FranzProducer) checkMirrorTopicConfig(ctx context.Context, topic string, ts time.Time) error {
+func (p *FranzProducer) checkMirrorTopicConfig(ctx context.Context, topic string, rec *kgo.Record) error {
+	ts := rec.Timestamp
 	if p.allowUncheckedTopicConfig {
 		p.noteUncheckedTopicConfig(ctx, topic)
 		return nil
@@ -402,24 +416,47 @@ func (p *FranzProducer) checkMirrorTopicConfig(ctx context.Context, topic string
 	if err != nil {
 		return err
 	}
+	if err := cfg.checkBatchBytes(topic, p.batchBytes, p.maxMessageBytesOverride); err != nil {
+		return err
+	}
+	if err := cfg.checkSize(topic, rec, p.batchBytes, p.maxMessageBytesOverride); err != nil {
+		return err
+	}
 	return cfg.checkTimestamp(topic, ts, p.now())
 }
 
-// topicConfigFor returns the cached configuration of topic, reading it again
-// when it is older than the refresh interval or marked stale. Any failed read
-// fails the record (fail closed).
+// topicConfigFor returns the configuration of topic to check a record against.
+//
+// Invariant 3 (fail closed): a cached configuration is served only while it is
+// younger than one refresh interval, and not marked stale. Past that the
+// configuration is read again, and if the read fails, for any reason, the
+// record fails with a coded error: the connector never produces under settings
+// it could not verify within the last interval. A tolerated failure that kept
+// serving the old configuration would let a lowered retention.ms or a changed
+// timestamp setting go unchecked for as long as the outage lasts. There is no
+// opt-in. The failed record is nacked, and the engine's recovery retries it
+// (bounded, see KAFKA_MIRROR_RECOVERY_UNBOUNDED), which reads the configuration
+// again.
 func (p *FranzProducer) topicConfigFor(ctx context.Context, topic string) (topicConfig, error) {
+	now := p.now()
 	p.topicCfgMu.Lock()
 	e, ok := p.topicCfgs[topic]
-	if ok && !e.stale && p.now().Sub(e.readAt) < p.refreshInterval {
-		cfg := e.cfg
-		p.topicCfgMu.Unlock()
+	fresh := ok && !e.stale && now.Sub(e.readAt) < p.refreshInterval
+	cfg := e.cfg
+	p.topicCfgMu.Unlock()
+	if fresh {
 		return cfg, nil
 	}
-	p.topicCfgMu.Unlock()
 
 	cfg, err := readTopicConfig(ctx, p.describer, topic)
+	// guard: mirror-stale-config-refused tests=^TestTopicConfig_NoStaleConfigServed$
 	if err != nil {
+		if ok {
+			sdk.Logger(ctx).Warn().Err(err).Str("topic", topic).
+				Int(MetricRefreshFailures, 1).
+				Msg("refreshing the destination topic configuration failed; the cached configuration is older than " +
+					"topicConfigRefreshInterval and is not used, so no record is produced to this topic until it can be read")
+		}
 		return topicConfig{}, err
 	}
 	p.storeTopicConfig(topic, cfg)
@@ -463,4 +500,73 @@ func (p *FranzProducer) noteUncheckedTopicConfig(ctx context.Context, topic stri
 		Msg("allowUncheckedTopicConfig is set: retention.ms, message.timestamp.type and the timestamp bounds " +
 			"are NOT checked; the broker may delete mirrored records older than retention.ms right after " +
 			"acknowledging them")
+}
+
+// Upper bounds on Kafka's record batch v2 framing, so the estimate never
+// undercounts what the broker measures against max.message.bytes.
+//
+// A batch is a 61 byte header plus records. A record is: its length (varint,
+// at most 5 bytes), attributes (1), timestamp delta (varlong, at most 10),
+// offset delta (varint, at most 5), key length (varint, at most 5) and key,
+// value length (at most 5) and value, header count (at most 5), then per header
+// a key length (at most 5) and key and a value length (at most 5) and value.
+// The mirror writes every record in a batch of its own at worst, so the
+// estimate charges the whole batch header to each record.
+const (
+	batchHeaderBytes  = 61
+	recordFramingMax  = 5 + 1 + 10 + 5 + 5 + 5 + 5
+	headerFramingMax  = 5 + 5
+	recordOverheadMax = batchHeaderBytes + recordFramingMax
+)
+
+// recordSizeEstimate is an upper bound of the encoded size of a record in a
+// batch of its own, before compression. See the framing constants.
+func recordSizeEstimate(key, value []byte, headers []kgo.RecordHeader) int64 {
+	n := int64(recordOverheadMax) + int64(len(key)) + int64(len(value))
+	for _, h := range headers {
+		n += headerFramingMax + int64(len(h.Key)) + int64(len(h.Value))
+	}
+	return n
+}
+
+// checkSize refuses a record whose estimated size exceeds the lower of the
+// topic limit (or the override) and the client batchBytes. Headers count
+// toward the limit and mirror mode adds headers a default pipeline does not
+// write, so a record that fit before can fail now; the broker's own
+// MESSAGE_TOO_LARGE remains the backstop.
+func (c topicConfig) checkSize(topic string, rec *kgo.Record, batchBytes int32, override int32) error {
+	topicMax := c.maxMessageBytes
+	if override > 0 {
+		topicMax = int64(override)
+	}
+	limit := topicMax
+	if b := int64(batchBytes); b > 0 && b < limit {
+		limit = b
+	}
+	est := recordSizeEstimate(rec.Key, rec.Value, rec.Headers)
+	// guard: mirror-record-size-check tests=^TestMirrorRefusesRecordOverTopicLimit$
+	if est > limit {
+		return fmt.Errorf("%w: topic %q: the record is about %d bytes with headers, over the limit of %d "+
+			"(%s=%d, batchBytes=%d) (config path: mirror); the estimate is of the uncompressed size, so if the "+
+			"data compresses well set maxMessageBytesOverride and let the broker judge, or raise %s on the topic",
+			ErrCodeRecordTooLarge, topic, est, limit, cfgMaxMessageBytes, topicMax, batchBytes, cfgMaxMessageBytes)
+	}
+	return nil
+}
+
+// checkBatchBytes refuses the topic when the client could assemble a batch
+// larger than the topic accepts: the broker would then reject the whole batch
+// after enqueue, which reorders (see the design, Ordering).
+func (c topicConfig) checkBatchBytes(topic string, batchBytes int32, override int32) error {
+	topicMax := c.maxMessageBytes
+	if override > 0 {
+		topicMax = int64(override)
+	}
+	// guard: mirror-batchbytes-check tests=^TestMirrorRefusesBatchBytesOverTopicMax$
+	if int64(batchBytes) > topicMax {
+		return fmt.Errorf("%w: batchBytes=%d is larger than %s=%d of topic %q (config path: batchBytes); "+
+			"set batchBytes at or below the topic limit", ErrCodeBatchBytesExceedsTopicMax,
+			batchBytes, cfgMaxMessageBytes, topicMax, topic)
+	}
+	return nil
 }
