@@ -223,11 +223,31 @@ source. Rules and caveats:
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
-- Timestamp topic-config checks are not yet enforced: a destination topic
-  with `message.timestamp.type=LogAppendTime`, a short `retention.ms`, or
-  `message.timestamp.before/after.max.ms` bounds may rewrite, expire or
-  reject preserved timestamps. The connector preserves the timestamp but
-  does not yet fail on these topic configurations.
+- A mirror needs a bounded recovery loop. Under the default DLQ a produce
+  error does not stop the pipeline: it recovers, re-reads the same batch and
+  produces it again, and without a bound that repeats forever, adding
+  duplicates after the rejected record on every pass. Conduit passes the
+  pipeline's `pipelines.error-recovery.max-same-record-retries` to the
+  connector, and `Open` fails with `KAFKA_MIRROR_RECOVERY_UNBOUNDED` unless
+  it is 1 or more (the engine default, -1, is unbounded; 10 is a reasonable
+  start). A Conduit that does not pass the setting counts as unbounded.
+- The destination topic's configuration is checked before any record is
+  produced, and again every `topicConfigRefreshInterval` (default 5m) and
+  after a broker `INVALID_TIMESTAMP`. A record is refused, never written,
+  when the topic has `message.timestamp.type=LogAppendTime`
+  (`KAFKA_TIMESTAMP_TYPE_LOG_APPEND`), when the record's timestamp is
+  outside `message.timestamp.before.max.ms`, `after.max.ms` or
+  `difference.max.ms` (`KAFKA_TIMESTAMP_OUT_OF_RANGE`), or when
+  `cleanup.policy` contains `delete` and the record is older than
+  `retention.ms` (`KAFKA_TIMESTAMP_OLDER_THAN_RETENTION`): the broker
+  acknowledges such a record and then deletes it. A configuration change
+  between two refreshes is not seen, so keep `retention.ms` above the age of
+  the records you mirror. If the connector cannot read the topic
+  configuration (no `DESCRIBE_CONFIGS` ACL, an unsupported broker),
+  `Open` fails with `KAFKA_TOPIC_CONFIG_UNREADABLE`. `allowUncheckedTopicConfig`
+  turns every one of these checks off and logs a WARN at start and at each
+  refresh: setting it asserts that retention, timestamp type and bounds are
+  compatible with the records being mirrored.
 
 ## Redpanda
 
@@ -438,6 +458,19 @@ pipelines:
           # Type: bool
           # Required: no
           allowLossyHeaders: "false"
+          # AllowUncheckedTopicConfig, valid only with mirror, skips every
+          # destination topic configuration check (timestamp type, timestamp
+          # bounds, retention) when the connector is not allowed to read the
+          # topic configuration. Without it, mirror mode refuses to run on a
+          # topic whose configuration it cannot read, because a retention
+          # shorter than the age of a mirrored record makes the broker delete
+          # the record right after acknowledging it. Setting it asserts that
+          # retention.ms, message.timestamp.type and the timestamp bounds of
+          # every destination topic are compatible with the age of the records
+          # being mirrored.
+          # Type: bool
+          # Required: no
+          allowUncheckedTopicConfig: "false"
           # BatchBytes limits the maximum size of a request in bytes before
           # being sent to a partition. This mirrors Kafka's max.message.bytes.
           # Type: int
@@ -465,6 +498,17 @@ pipelines:
           # Type: string
           # Required: no
           compression: "snappy"
+          # RecoveryBound is set by Conduit, never by the user: the value of the
+          # engine setting pipelines.error-recovery.max-same-record-retries for
+          # the pipeline this connector runs in. Mirror mode refuses to open
+          # unless it is at least 1, because with the engine default (-1,
+          # unbounded) a produce error makes the pipeline re-read and re-produce
+          # the same batch without end, appending duplicates after the rejected
+          # record on every pass. A Conduit that predates the setting does not
+          # provide it, which counts as unbounded.
+          # Type: string
+          # Required: no
+          conduit.pipeline.maxSameRecordRetries: ""
           # DeliveryTimeout for write operation performed by the Writer.
           # Type: duration
           # Required: no
@@ -524,6 +568,14 @@ pipelines:
           # Type: string
           # Required: no
           topic: "{{ index .Metadata "opencdc.collection" }}"
+          # TopicConfigRefreshInterval is how often the cached destination topic
+          # configuration is read again in mirror mode. Minimum 10s. A
+          # configuration change (an operator lowers retention.ms) is picked up
+          # within this interval; records produced in between are not
+          # re-checked.
+          # Type: duration
+          # Required: no
+          topicConfigRefreshInterval: "5m"
           # Maximum delay before an incomplete batch is written to the
           # destination.
           # Type: duration

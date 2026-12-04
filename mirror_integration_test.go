@@ -47,7 +47,11 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 	servers := test.ServerList()
 
 	// Records with explicit partitions, binary headers, repeated keys, and a
-	// fixed timestamp.
+	// explicit timestamp. It is relative to now, one hour back, so it sits
+	// inside the destination topic's retention (Redpanda's default is 7 days):
+	// mirror mode refuses a record older than retention.ms, and a fixed date
+	// goes stale and starts tripping that check. Millisecond precision, as
+	// Kafka stores it.
 	//
 	// The timestamp must be recent. The broker applies retention.ms (7 days by
 	// default) to the record timestamp, not to its arrival time, so a record
@@ -103,6 +107,8 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 		"topic":   dstTopic,
 		"mirror":  "true",
 		"acks":    "all",
+		// What Conduit sets from pipelines.error-recovery.max-same-record-retries.
+		"conduit.pipeline.maxSameRecordRetries": "10",
 	}
 
 	src := NewSource()
@@ -177,6 +183,8 @@ func TestMirror_Integration_PartitionCountMismatch(t *testing.T) {
 		"topic":   dstTopic,
 		"mirror":  "true",
 		"acks":    "all",
+		// What Conduit sets from pipelines.error-recovery.max-same-record-retries.
+		"conduit.pipeline.maxSameRecordRetries": "10",
 	}
 
 	src := NewSource()

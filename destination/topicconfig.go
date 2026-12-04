@@ -1,0 +1,466 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package destination
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// Destination topic configuration checks for mirror mode (see the kafka mirror
+// passthrough design in ConduitIO/conduit, "Topic configuration checks" and
+// "Timestamp preconditions").
+//
+// Mirror mode writes the source record's timestamp. Three destination topic
+// settings change what the broker does with it, and one of them loses data
+// without any error:
+//
+//   - message.timestamp.type=LogAppendTime: the broker overwrites the
+//     timestamp, so preservation cannot be honoured.
+//   - message.timestamp.before/after.max.ms (difference.max.ms before Kafka
+//     4.0): the broker rejects the whole produce batch when one record is
+//     outside the window.
+//   - retention.ms with cleanup.policy=delete: the broker acknowledges a
+//     record whose timestamp is older than now-retention and then deletes it.
+//     Invariant 3 (at-least-once is the floor): this is a silent drop after a
+//     successful ack, so the connector refuses such a record before producing
+//     it, and refuses to run at all when it cannot read the configuration.
+
+// Topic configuration keys read with DescribeConfigs.
+const (
+	cfgCleanupPolicy   = "cleanup.policy"
+	cfgTimestampType   = "message.timestamp.type"
+	cfgRetentionMs     = "retention.ms"
+	cfgBeforeMaxMs     = "message.timestamp.before.max.ms"
+	cfgAfterMaxMs      = "message.timestamp.after.max.ms"
+	cfgDifferenceMaxMs = "message.timestamp.difference.max.ms"
+
+	timestampTypeLogAppend = "LogAppendTime"
+)
+
+// topicConfigReader is the part of kadm.Client that reads topic configuration.
+type topicConfigReader interface {
+	DescribeTopicConfigs(ctx context.Context, topics ...string) (kadm.ResourceConfigs, error)
+}
+
+// topicConfig is the subset of a topic's configuration that mirror mode
+// checks. A negative duration field means "no limit".
+type topicConfig struct {
+	cleanupPolicy string
+	timestampType string
+
+	retentionMs      int64
+	beforeMaxMs      int64
+	afterMaxMs       int64
+	differenceMaxMs  int64
+	hasRetentionRule bool // cleanup.policy contains delete
+}
+
+// finite reports whether a Kafka limit is a real bound. Kafka expresses "no
+// limit" as -1 (retention.ms) or Long.MAX_VALUE (the timestamp bounds); a
+// broker that does not describe a bound leaves it at the zero value, which
+// parseTopicConfig replaces with "no limit".
+func finite(v int64) bool { return v >= 0 && v < math.MaxInt64 }
+
+// readError is a failed topic configuration read. code is the stable code the
+// record fails with; transient says whether waiting could help (it never
+// applies to the first read, which has no earlier configuration to fall back
+// on).
+type readError struct {
+	code      error
+	transient bool
+	cause     error
+	msg       string
+}
+
+func (e *readError) Error() string {
+	if e.cause != nil {
+		return fmt.Sprintf("%v: %s: %v", e.code, e.msg, e.cause)
+	}
+	return fmt.Sprintf("%v: %s", e.code, e.msg)
+}
+func (e *readError) Unwrap() []error { return []error{e.code, e.cause} }
+
+// readTopicConfig reads and parses the configuration of one topic. Every
+// outcome that does not yield a complete configuration is an error: nothing
+// here ever returns a configuration it could not verify.
+func readTopicConfig(ctx context.Context, r topicConfigReader, topic string) (topicConfig, error) {
+	rcs, err := r.DescribeTopicConfigs(ctx, topic)
+	if err != nil {
+		return topicConfig{}, classifyDescribeError(ctx, topic, err)
+	}
+
+	var rc *kadm.ResourceConfig
+	for i := range rcs {
+		if rcs[i].Name == topic {
+			rc = &rcs[i]
+			break
+		}
+	}
+	if rc == nil {
+		return topicConfig{}, &readError{
+			code: ErrCodeTopicConfigUnreadable,
+			msg: fmt.Sprintf("the broker returned no configuration for topic %q (config path: mirror); "+
+				"if the broker does not support DescribeConfigs, set allowUncheckedTopicConfig and accept that "+
+				"retention, timestamp type and timestamp bounds are then not checked", topic),
+		}
+	}
+	if rc.Err != nil {
+		// UNKNOWN_TOPIC_OR_PARTITION is checked first: kerr marks it
+		// retriable, and retrying a deleted topic would only delay the failure.
+		if errors.Is(rc.Err, kerr.UnknownTopicOrPartition) {
+			return topicConfig{}, &readError{
+				code:  ErrCodeDestinationTopicMissing,
+				cause: rc.Err,
+				msg: fmt.Sprintf("topic %q does not exist (config path: mirror); mirror mode does not create topics: "+
+					"create it with at least as many partitions as the source topic", topic),
+			}
+		}
+		return topicConfig{}, &readError{
+			code:      ErrCodeTopicConfigUnreadable,
+			transient: kerr.IsRetriable(rc.Err),
+			cause:     rc.Err,
+			msg:       fmt.Sprintf("reading the configuration of topic %q failed (config path: mirror)", topic),
+		}
+	}
+	return parseTopicConfig(topic, rc.Configs)
+}
+
+// classifyDescribeError classifies a top-level DescribeTopicConfigs error. The
+// order matters and follows the design: authorization first, then request
+// failures that cannot heal by waiting, then everything else fails fast.
+func classifyDescribeError(ctx context.Context, topic string, err error) error {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		// Shutdown, not a broker problem: do not count it as a failed read.
+		return err
+	}
+
+	var authErr *kadm.AuthError
+	// guard: mirror-describeconfigs-denied tests=^TestMirrorRefusesWhenDescribeConfigsDenied$
+	if errors.As(err, &authErr) {
+		return &readError{
+			code:  ErrCodeTopicConfigUnreadable,
+			cause: err,
+			msg: fmt.Sprintf("not authorized to read the configuration of topic %q (config path: mirror); "+
+				"grant the connector's principal DESCRIBE_CONFIGS on the topic, or set allowUncheckedTopicConfig "+
+				"to accept that retention, timestamp type and timestamp bounds are then not checked", topic),
+		}
+	}
+
+	var shardErrs *kadm.ShardErrors
+	if errors.As(err, &shardErrs) {
+		if fatalShardErrors(shardErrs) {
+			return &readError{
+				code:  ErrCodeTopicConfigUnreadable,
+				cause: err,
+				msg: fmt.Sprintf("reading the configuration of topic %q failed with an error that waiting "+
+					"will not fix (config path: mirror)", topic),
+			}
+		}
+		return &readError{
+			code:      ErrCodeTopicConfigUnreadable,
+			transient: true,
+			cause:     err,
+			msg:       fmt.Sprintf("reading the configuration of topic %q failed (config path: mirror)", topic),
+		}
+	}
+
+	// Not classified, so not assumed transient.
+	return &readError{
+		code:  ErrCodeTopicConfigUnreadable,
+		cause: err,
+		msg:   fmt.Sprintf("reading the configuration of topic %q failed (config path: mirror)", topic),
+	}
+}
+
+// fatalShardErrors reports whether any shard error is one that retrying does
+// not fix: bad credentials, an unsupported SASL mechanism, authorization, or a
+// closed client.
+func fatalShardErrors(se *kadm.ShardErrors) bool {
+	for _, s := range se.Errs {
+		var authErr *kadm.AuthError
+		switch {
+		case errors.As(s.Err, &authErr),
+			errors.Is(s.Err, kerr.SaslAuthenticationFailed),
+			errors.Is(s.Err, kerr.UnsupportedSaslMechanism),
+			errors.Is(s.Err, kerr.IllegalSaslState),
+			errors.Is(s.Err, kgo.ErrClientClosed):
+			return true
+		}
+	}
+	return false
+}
+
+// parseTopicConfig extracts the checked settings. A broker that answers
+// successfully but without the settings the checks need is treated as
+// unreadable, never as "no constraints".
+func parseTopicConfig(topic string, configs []kadm.Config) (topicConfig, error) {
+	values := make(map[string]string, len(configs))
+	for _, c := range configs {
+		if c.Value != nil {
+			values[c.Key] = *c.Value
+		}
+	}
+
+	unreadable := func(format string, a ...any) error {
+		return &readError{
+			code: ErrCodeTopicConfigUnreadable,
+			msg: fmt.Sprintf("topic %q: ", topic) + fmt.Sprintf(format, a...) +
+				" (config path: mirror); set allowUncheckedTopicConfig to accept that retention, timestamp type " +
+				"and timestamp bounds are then not checked",
+		}
+	}
+
+	var c topicConfig
+	var ok bool
+
+	if c.cleanupPolicy, ok = values[cfgCleanupPolicy]; !ok {
+		return topicConfig{}, unreadable("the broker did not return %s", cfgCleanupPolicy)
+	}
+	if c.timestampType, ok = values[cfgTimestampType]; !ok {
+		return topicConfig{}, unreadable("the broker did not return %s", cfgTimestampType)
+	}
+	c.hasRetentionRule = hasPolicy(c.cleanupPolicy, "delete")
+
+	c.retentionMs = -1
+	if c.hasRetentionRule {
+		v, ok := values[cfgRetentionMs]
+		if !ok {
+			return topicConfig{}, unreadable("the broker did not return %s for a topic with cleanup.policy=%s",
+				cfgRetentionMs, c.cleanupPolicy)
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return topicConfig{}, unreadable("%s=%q is not a number", cfgRetentionMs, v)
+		}
+		c.retentionMs = n
+	}
+
+	// The timestamp bounds are optional: Redpanda does not describe them.
+	// Absent means no bound the connector can know about.
+	for _, b := range []struct {
+		key string
+		dst *int64
+	}{
+		{cfgBeforeMaxMs, &c.beforeMaxMs},
+		{cfgAfterMaxMs, &c.afterMaxMs},
+		{cfgDifferenceMaxMs, &c.differenceMaxMs},
+	} {
+		*b.dst = -1
+		v, ok := values[b.key]
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return topicConfig{}, unreadable("%s=%q is not a number", b.key, v)
+		}
+		*b.dst = n
+	}
+	return c, nil
+}
+
+func hasPolicy(cleanupPolicy, policy string) bool {
+	for _, p := range strings.Split(cleanupPolicy, ",") {
+		if strings.TrimSpace(p) == policy {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTimestamp fails when the destination topic's configuration means the
+// broker would not keep ts as written. It never coerces: the record fails and
+// the operator changes the topic or turns mirror off.
+func (c topicConfig) checkTimestamp(topic string, ts, now time.Time) error {
+	// Invariant 6 (no silent mangling): the broker would replace the preserved
+	// timestamp with its own append time.
+	// guard: mirror-timestamp-type-check tests=^TestMirrorRefusesLogAppendTimeTopic$
+	if c.timestampType == timestampTypeLogAppend {
+		return fmt.Errorf("%w: topic %q has %s=%s, so the broker would overwrite the preserved timestamp "+
+			"(config path: mirror); use a CreateTime topic or turn mirror off",
+			ErrCodeTimestampTypeLogAppend, topic, cfgTimestampType, c.timestampType)
+	}
+
+	tsMs, nowMs := ts.UnixMilli(), now.UnixMilli()
+	age := nowMs - tsMs // negative: the record is from the future
+
+	// The broker rejects the whole produce batch when one record is outside the
+	// window, which would fail its valid neighbours too, so the record is
+	// refused here, before it is enqueued.
+	// guard: mirror-timestamp-bounds-check tests=^TestMirrorRefusesTimestampOutsideTopicBounds$
+	if msg := c.outsideWindow(age); msg != "" {
+		return fmt.Errorf("%w: topic %q: %s (config path: mirror); widen the topic's timestamp bounds "+
+			"or turn mirror off", ErrCodeTimestampOutOfRange, topic, msg)
+	}
+
+	// Invariant 3 (at-least-once floor): Kafka's time retention is evaluated on
+	// record timestamps. A record older than the retention is acknowledged and
+	// then deleted, which would be a silent loss after a successful ack.
+	// guard: mirror-retention-check tests=^TestMirrorRefusesRetentionShorterThanRecordAge$
+	if c.hasRetentionRule && finite(c.retentionMs) && age > c.retentionMs {
+		return fmt.Errorf("%w: topic %q has %s=%d but the record is %s old (timestamp %d) and the broker would "+
+			"delete it right after acknowledging the write (config path: mirror); raise %s on the topic "+
+			"(-1 keeps records forever) or turn mirror off",
+			ErrCodeTimestampOlderThanRetention, topic, cfgRetentionMs, c.retentionMs,
+			time.Duration(age)*time.Millisecond, tsMs, cfgRetentionMs)
+	}
+	return nil
+}
+
+// outsideWindow returns a description when a record of the given age (now minus
+// its timestamp, in ms) is outside the topic's timestamp bounds, else "".
+func (c topicConfig) outsideWindow(age int64) string {
+	if finite(c.beforeMaxMs) && age > c.beforeMaxMs {
+		return fmt.Sprintf("the record is %dms older than the broker clock, more than %s=%d",
+			age, cfgBeforeMaxMs, c.beforeMaxMs)
+	}
+	if finite(c.afterMaxMs) && -age > c.afterMaxMs {
+		return fmt.Sprintf("the record is %dms ahead of the broker clock, more than %s=%d",
+			-age, cfgAfterMaxMs, c.afterMaxMs)
+	}
+	if finite(c.differenceMaxMs) && abs64(age) > c.differenceMaxMs {
+		return fmt.Sprintf("the record differs from the broker clock by %dms, more than %s=%d",
+			abs64(age), cfgDifferenceMaxMs, c.differenceMaxMs)
+	}
+	return ""
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// cachedTopicConfig is the last configuration read for a topic.
+type cachedTopicConfig struct {
+	cfg    topicConfig
+	readAt time.Time
+	// stale forces a re-read on the next record, set after the broker rejected
+	// a record with INVALID_TIMESTAMP (the configuration changed under us).
+	stale bool
+}
+
+// openMirrorChecks runs at Open in mirror mode. For a static topic it reads the
+// destination topic configuration before any record is produced, so a topic
+// the connector cannot verify refuses the pipeline at start. A templated topic
+// has no name yet; it is read on its first record.
+func (p *FranzProducer) openMirrorChecks(ctx context.Context) error {
+	if !p.mirror {
+		return nil
+	}
+	if p.allowUncheckedTopicConfig {
+		p.noteUncheckedTopicConfig(ctx, p.defaultTopic)
+		return nil
+	}
+	if p.getTopic != nil {
+		return nil
+	}
+
+	cfg, err := readTopicConfig(ctx, p.describer, p.defaultTopic)
+	// Invariant 3: a topic whose retention cannot be read may delete mirrored
+	// records right after acknowledging them, so the pipeline does not start.
+	// guard: mirror-topic-config-unreadable tests=^TestMirrorOpenRefusesWithoutTopicConfig$
+	if err != nil {
+		return err
+	}
+	p.storeTopicConfig(p.defaultTopic, cfg)
+	return nil
+}
+
+// checkMirrorTopicConfig applies the destination topic checks to a record about
+// to be produced to topic with timestamp ts.
+func (p *FranzProducer) checkMirrorTopicConfig(ctx context.Context, topic string, ts time.Time) error {
+	if p.allowUncheckedTopicConfig {
+		p.noteUncheckedTopicConfig(ctx, topic)
+		return nil
+	}
+	cfg, err := p.topicConfigFor(ctx, topic)
+	if err != nil {
+		return err
+	}
+	return cfg.checkTimestamp(topic, ts, p.now())
+}
+
+// topicConfigFor returns the cached configuration of topic, reading it again
+// when it is older than the refresh interval or marked stale. Any failed read
+// fails the record (fail closed).
+func (p *FranzProducer) topicConfigFor(ctx context.Context, topic string) (topicConfig, error) {
+	p.topicCfgMu.Lock()
+	e, ok := p.topicCfgs[topic]
+	if ok && !e.stale && p.now().Sub(e.readAt) < p.refreshInterval {
+		cfg := e.cfg
+		p.topicCfgMu.Unlock()
+		return cfg, nil
+	}
+	p.topicCfgMu.Unlock()
+
+	cfg, err := readTopicConfig(ctx, p.describer, topic)
+	if err != nil {
+		return topicConfig{}, err
+	}
+	p.storeTopicConfig(topic, cfg)
+	return cfg, nil
+}
+
+func (p *FranzProducer) storeTopicConfig(topic string, cfg topicConfig) {
+	p.topicCfgMu.Lock()
+	p.topicCfgs[topic] = cachedTopicConfig{cfg: cfg, readAt: p.now()}
+	p.topicCfgMu.Unlock()
+}
+
+// invalidateTopicConfig marks the cached configuration of topic stale.
+func (p *FranzProducer) invalidateTopicConfig(topic string) {
+	p.topicCfgMu.Lock()
+	if e, ok := p.topicCfgs[topic]; ok {
+		e.stale = true
+		p.topicCfgs[topic] = e
+	}
+	p.topicCfgMu.Unlock()
+}
+
+// noteUncheckedTopicConfig logs the allowUncheckedTopicConfig assertion at
+// WARN: at start, and again once per refresh interval per topic. It is the
+// record that the operator, not the connector, vouches for the topic.
+func (p *FranzProducer) noteUncheckedTopicConfig(ctx context.Context, topic string) {
+	p.topicCfgMu.Lock()
+	last, seen := p.uncheckedWarned[topic]
+	now := p.now()
+	warn := !seen || now.Sub(last) >= p.refreshInterval
+	if warn {
+		p.uncheckedWarned[topic] = now
+	}
+	p.topicCfgMu.Unlock()
+	if !warn {
+		return
+	}
+	sdk.Logger(ctx).Warn().
+		Str("topic", topic).
+		Int(MetricUncheckedTopicConfig, 1).
+		Msg("allowUncheckedTopicConfig is set: retention.ms, message.timestamp.type and the timestamp bounds " +
+			"are NOT checked; the broker may delete mirrored records older than retention.ms right after " +
+			"acknowledging them")
+}

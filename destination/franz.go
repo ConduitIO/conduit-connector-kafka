@@ -53,6 +53,18 @@ type FranzProducer struct {
 	allowLossyHeaders bool
 	produceTimeout    time.Duration
 
+	// Destination topic configuration checks in mirror mode (see
+	// topicconfig.go). describer reads the configuration, now is the clock the
+	// record timestamps are compared against, and topicCfgs caches the last
+	// read per topic. Guarded by topicCfgMu.
+	describer                 topicConfigReader
+	now                       func() time.Time
+	allowUncheckedTopicConfig bool
+	refreshInterval           time.Duration
+	topicCfgMu                sync.Mutex
+	topicCfgs                 map[string]cachedTopicConfig
+	uncheckedWarned           map[string]time.Time
+
 	// partitions caches the destination partition count per topic in mirror
 	// mode (see checkMirrorPartition). Guarded by partitionsMu.
 	partitionsMu sync.Mutex
@@ -131,17 +143,28 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 		keyEncoder = kafkaConnectEncoder{}
 	}
 
-	return &FranzProducer{
-		client:            cl,
-		keyEncoder:        keyEncoder,
-		getTopic:          topicFn,
-		defaultTopic:      topic,
-		mirror:            cfg.Mirror,
-		allowLossyHeaders: cfg.AllowLossyHeaders,
-		produceTimeout:    cfg.ProduceTimeout,
-		partitions:        make(map[string]int32),
-		closed:            make(chan struct{}),
-	}, nil
+	p := &FranzProducer{
+		client:                    cl,
+		keyEncoder:                keyEncoder,
+		getTopic:                  topicFn,
+		defaultTopic:              topic,
+		mirror:                    cfg.Mirror,
+		allowLossyHeaders:         cfg.AllowLossyHeaders,
+		produceTimeout:            cfg.ProduceTimeout,
+		describer:                 kadm.NewClient(cl),
+		now:                       time.Now,
+		allowUncheckedTopicConfig: cfg.AllowUncheckedTopicConfig,
+		refreshInterval:           cfg.TopicConfigRefreshInterval,
+		topicCfgs:                 make(map[string]cachedTopicConfig),
+		uncheckedWarned:           make(map[string]time.Time),
+		partitions:                make(map[string]int32),
+		closed:                    make(chan struct{}),
+	}
+	if err := p.openMirrorChecks(ctx); err != nil {
+		cl.Close()
+		return nil, err
+	}
+	return p, nil
 }
 
 func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (int, error) {
@@ -372,6 +395,11 @@ func (p *FranzProducer) recordPostEnqueueError(ctx context.Context, r *kgo.Recor
 	topic, partition := "", int32(0)
 	if r != nil {
 		topic, partition = r.Topic, r.Partition
+		if errors.Is(err, kerr.InvalidTimestamp) {
+			// The topic's timestamp configuration changed under us: read it
+			// again before the next record instead of waiting for the interval.
+			p.invalidateTopicConfig(topic)
+		}
 	}
 	sdk.Logger(ctx).Warn().
 		Err(err).
@@ -424,6 +452,9 @@ func (p *FranzProducer) prepareMirrorRecord(ctx context.Context, r opencdc.Recor
 	}
 
 	if err := p.checkMirrorPartition(ctx, r, rec.Topic, rec.Partition); err != nil {
+		return nil, err
+	}
+	if err := p.checkMirrorTopicConfig(ctx, rec.Topic, rec.Timestamp); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -496,6 +527,9 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 }
 
 func (p *FranzProducer) Close(_ context.Context) error {
+	if p == nil {
+		return nil // never created: nothing to close
+	}
 	p.poisoned.Store(true)
 	p.closeOnce.Do(func() {
 		close(p.closed)

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"text/template"
 	"text/template/parse"
@@ -77,6 +78,31 @@ type Config struct {
 	// ProduceTimeout is a connector-side bound on a Write in mirror mode,
 	// because deliveryTimeout must stay unset there. Minimum 30s, maximum 1h.
 	ProduceTimeout time.Duration `json:"produceTimeout" default:"2m"`
+	// AllowUncheckedTopicConfig, valid only with mirror, skips every
+	// destination topic configuration check (timestamp type, timestamp bounds,
+	// retention) when the connector is not allowed to read the topic
+	// configuration. Without it, mirror mode refuses to run on a topic whose
+	// configuration it cannot read, because a retention shorter than the age of
+	// a mirrored record makes the broker delete the record right after
+	// acknowledging it. Setting it asserts that retention.ms,
+	// message.timestamp.type and the timestamp bounds of every destination
+	// topic are compatible with the age of the records being mirrored.
+	AllowUncheckedTopicConfig bool `json:"allowUncheckedTopicConfig"`
+	// TopicConfigRefreshInterval is how often the cached destination topic
+	// configuration is read again in mirror mode. Minimum 10s. A configuration
+	// change (an operator lowers retention.ms) is picked up within this
+	// interval; records produced in between are not re-checked.
+	TopicConfigRefreshInterval time.Duration `json:"topicConfigRefreshInterval" default:"5m"`
+
+	// RecoveryBound is set by Conduit, never by the user: the value of the
+	// engine setting pipelines.error-recovery.max-same-record-retries for the
+	// pipeline this connector runs in. Mirror mode refuses to open unless it is
+	// at least 1, because with the engine default (-1, unbounded) a produce
+	// error makes the pipeline re-read and re-produce the same batch without
+	// end, appending duplicates after the rejected record on every pass. A
+	// Conduit that predates the setting does not provide it, which counts as
+	// unbounded.
+	RecoveryBound string `json:"conduit.pipeline.maxSameRecordRetries"`
 
 	// useKafkaConnectKeyFormat defines if the produced key in a kafka message
 	// should be in the kafka connect format (i.e. JSON with schema).
@@ -101,6 +127,9 @@ const (
 	minProduceTimeout = 30 * time.Second
 	maxProduceTimeout = time.Hour
 )
+
+// minTopicConfigRefreshInterval is the lower bound of topicConfigRefreshInterval.
+const minTopicConfigRefreshInterval = 10 * time.Second
 
 func (c *Config) RequiredAcks() kgo.Acks {
 	switch c.Acks {
@@ -164,10 +193,15 @@ func (c *Config) Validate(ctx context.Context) error {
 // replaces (see the mirror design). All errors name the option to change.
 func (c *Config) validateMirror() []error {
 	if !c.Mirror {
+		var errs []error
 		if c.AllowLossyHeaders {
-			return []error{fmt.Errorf("allowLossyHeaders requires mirror=true")}
+			errs = append(errs, fmt.Errorf("allowLossyHeaders requires mirror=true"))
 		}
-		return nil
+		if c.AllowUncheckedTopicConfig {
+			errs = append(errs, fmt.Errorf("%w: allowUncheckedTopicConfig requires mirror=true",
+				ErrCodeAllowUncheckedNeedsMirror))
+		}
+		return errs
 	}
 
 	var errs []error
@@ -199,6 +233,12 @@ func (c *Config) validateMirror() []error {
 		errs = append(errs, fmt.Errorf(
 			"%w: produceTimeout must be between %s and %s; got %s",
 			ErrCodeProduceTimeoutOutOfRange, minProduceTimeout, maxProduceTimeout, c.ProduceTimeout,
+		))
+	}
+	if c.TopicConfigRefreshInterval < minTopicConfigRefreshInterval {
+		errs = append(errs, fmt.Errorf(
+			"%w: topicConfigRefreshInterval must be at least %s; got %s",
+			ErrCodeRefreshIntervalOutOfRange, minTopicConfigRefreshInterval, c.TopicConfigRefreshInterval,
 		))
 	}
 	return errs
@@ -331,3 +371,32 @@ func simpleMetadataIndex(src string) (string, bool) {
 // builtinIndex is a placeholder for the index builtin, needed only so
 // parse.Parse recognizes the "index" identifier in the simple shape check.
 func builtinIndex() {}
+
+// recoveryBoundKey is the engine setting the reserved connector setting
+// mirrors (see Config.RecoveryBound).
+const recoveryBoundKey = "pipelines.error-recovery.max-same-record-retries"
+
+// CheckRecoveryBound refuses a mirror pipeline whose recovery loop is not
+// bounded. The engine tells the connector its effective
+// pipelines.error-recovery.max-same-record-retries; anything below 1, absent,
+// or not a number counts as unbounded, so an engine that predates the setting
+// fails closed.
+func (c *Config) CheckRecoveryBound() error {
+	v := strings.TrimSpace(c.RecoveryBound)
+	if v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+			return nil
+		}
+	}
+	seen := "not provided by Conduit (an engine that predates the setting)"
+	if v != "" {
+		seen = fmt.Sprintf("%q", v)
+	}
+	return fmt.Errorf(
+		"%w: mirror needs a bounded recovery loop, but %s is %s (config path: %s). "+
+			"Without a bound a produce error makes the pipeline re-read and re-produce the same batch without end, "+
+			"adding duplicates after the rejected record on every pass. Set %s to a value of 1 or more "+
+			"(10 is a reasonable start) in Conduit's configuration, and use a Conduit version that passes it to connectors",
+		ErrCodeMirrorRecoveryUnbounded, recoveryBoundKey, seen, "conduit.pipeline.maxSameRecordRetries", recoveryBoundKey,
+	)
+}
