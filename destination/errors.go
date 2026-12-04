@@ -21,10 +21,15 @@ import "errors"
 // names follow the kafka mirror passthrough design in ConduitIO/conduit.
 var (
 	// Config validation.
-	ErrCodeMirrorAcks               = errors.New("KAFKA_MIRROR_ACKS")
-	ErrCodeDeliveryTimeoutWithTS    = errors.New("KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP")
-	ErrCodeMirrorFormatSet          = errors.New("KAFKA_MIRROR_FORMAT_SET")
-	ErrCodeProduceTimeoutOutOfRange = errors.New("KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE")
+	ErrCodeMirrorAcks                = errors.New("KAFKA_MIRROR_ACKS")
+	ErrCodeDeliveryTimeoutWithTS     = errors.New("KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP")
+	ErrCodeMirrorFormatSet           = errors.New("KAFKA_MIRROR_FORMAT_SET")
+	ErrCodeProduceTimeoutOutOfRange  = errors.New("KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE")
+	ErrCodeAllowUncheckedNeedsMirror = errors.New("KAFKA_ALLOW_UNCHECKED_TOPIC_CONFIG_NEEDS_MIRROR")
+	ErrCodeRefreshIntervalOutOfRange = errors.New("KAFKA_TOPIC_CONFIG_REFRESH_INTERVAL_OUT_OF_RANGE")
+
+	// Open refusals in mirror mode.
+	ErrCodeMirrorRecoveryUnbounded = errors.New("KAFKA_MIRROR_RECOVERY_UNBOUNDED")
 
 	// Record failures in mirror mode.
 	ErrCodePartitionInvalid          = errors.New("KAFKA_PARTITION_INVALID")
@@ -41,7 +46,14 @@ var (
 	ErrCodeMirrorKeyNullnessUnknown  = errors.New("KAFKA_MIRROR_KEY_NULLNESS_UNKNOWN")
 	ErrCodeProduceTimeout            = errors.New("KAFKA_PRODUCE_TIMEOUT")
 
+	// Topic configuration checks (see topicconfig.go).
+	ErrCodeTopicConfigUnreadable       = errors.New("KAFKA_TOPIC_CONFIG_UNREADABLE")
+	ErrCodeTimestampTypeLogAppend      = errors.New("KAFKA_TIMESTAMP_TYPE_LOG_APPEND")
+	ErrCodeTimestampOutOfRange         = errors.New("KAFKA_TIMESTAMP_OUT_OF_RANGE")
+	ErrCodeTimestampOlderThanRetention = errors.New("KAFKA_TIMESTAMP_OLDER_THAN_RETENTION")
+
 	// Metric names. The SDK has no connector metrics API yet, so they are
 	// reported as structured log fields with these names.
-	MetricPostEnqueueErrors = "kafka_destination_post_enqueue_errors_total"
+	MetricPostEnqueueErrors    = "kafka_destination_post_enqueue_errors_total"
+	MetricUncheckedTopicConfig = "kafka_destination_unchecked_topic_config"
 )

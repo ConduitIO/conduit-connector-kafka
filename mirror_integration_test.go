@@ -96,6 +96,8 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 		"topic":   dstTopic,
 		"mirror":  "true",
 		"acks":    "all",
+		// What Conduit sets from pipelines.error-recovery.max-same-record-retries.
+		"conduit.pipeline.maxSameRecordRetries": "10",
 	}
 
 	src := NewSource()
@@ -166,6 +168,8 @@ func TestMirror_Integration_PartitionCountMismatch(t *testing.T) {
 		"topic":   dstTopic,
 		"mirror":  "true",
 		"acks":    "all",
+		// What Conduit sets from pipelines.error-recovery.max-same-record-retries.
+		"conduit.pipeline.maxSameRecordRetries": "10",
 	}
 
 	src := NewSource()

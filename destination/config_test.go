@@ -169,9 +169,10 @@ func TestSimpleMetadataIndex(t *testing.T) {
 func TestConfig_ValidateMirror(t *testing.T) {
 	base := func() Config {
 		return Config{
-			Topic:          "topic",
-			Acks:           "all",
-			ProduceTimeout: 2 * time.Minute,
+			Topic:                      "topic",
+			Acks:                       "all",
+			ProduceTimeout:             2 * time.Minute,
+			TopicConfigRefreshInterval: 5 * time.Minute,
 		}
 	}
 	withFormat := func(f string) *string { return &f }
@@ -208,6 +209,12 @@ func TestConfig_ValidateMirror(t *testing.T) {
 			ErrCodeProduceTimeoutOutOfRange,
 		},
 		{
+			"topicConfigRefreshInterval below minimum",
+			func(c *Config) { c.TopicConfigRefreshInterval = 9 * time.Second },
+			ErrCodeRefreshIntervalOutOfRange,
+		},
+		{"allowUncheckedTopicConfig with mirror", func(c *Config) { c.AllowUncheckedTopicConfig = true }, nil},
+		{
 			"produceTimeout zero",
 			func(c *Config) { c.ProduceTimeout = 0 },
 			ErrCodeProduceTimeoutOutOfRange,
@@ -230,6 +237,13 @@ func TestConfig_ValidateMirror(t *testing.T) {
 			is.True(errors.Is(err, tc.wantErr))
 		})
 	}
+}
+
+func TestConfig_Validate_AllowUncheckedTopicConfigRequiresMirror(t *testing.T) {
+	is := is.New(t)
+	cfg := Config{Topic: "topic", AllowUncheckedTopicConfig: true}
+	err := cfg.Validate(context.Background())
+	is.True(errors.Is(err, ErrCodeAllowUncheckedNeedsMirror))
 }
 
 func TestConfig_Validate_AllowLossyHeadersRequiresMirror(t *testing.T) {

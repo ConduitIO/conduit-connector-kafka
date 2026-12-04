@@ -83,6 +83,17 @@ func (d *Destination) Config() sdk.DestinationConfig {
 }
 
 func (d *Destination) Open(ctx context.Context) error {
+	if d.config.Mirror {
+		// Invariant 3: with unbounded recovery, a produce error makes the
+		// pipeline re-read and re-produce the same batch forever, appending the
+		// records after the rejected one to the partition on every pass. The
+		// refusal happens before anything is dialed or produced.
+		// guard: mirror-recovery-unbounded tests=^TestMirrorOpenRefusesWithoutRecoveryBound$
+		if err := d.config.CheckRecoveryBound(); err != nil {
+			return err
+		}
+	}
+
 	err := d.config.TryDial(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to dial broker: %w", err)
