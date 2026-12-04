@@ -423,9 +423,10 @@ func TestPrepareMirrorRecord_ChecksTopicConfig(t *testing.T) {
 func TestParseTopicConfig_MissingOrBadKeysAreUnreadable(t *testing.T) {
 	base := func() map[string]string {
 		return map[string]string{
-			cfgCleanupPolicy: "delete",
-			cfgTimestampType: "CreateTime",
-			cfgRetentionMs:   "-1",
+			cfgCleanupPolicy:   "delete",
+			cfgTimestampType:   "CreateTime",
+			cfgRetentionMs:     "-1",
+			cfgMaxMessageBytes: "1048588",
 		}
 	}
 	toConfigs := func(kv map[string]string) []kadm.Config {
@@ -450,6 +451,8 @@ func TestParseTopicConfig_MissingOrBadKeysAreUnreadable(t *testing.T) {
 		{"non-numeric before.max.ms", func(m map[string]string) { m[cfgBeforeMaxMs] = "soon" }},
 		{"non-numeric after.max.ms", func(m map[string]string) { m[cfgAfterMaxMs] = "soon" }},
 		{"non-numeric difference.max.ms", func(m map[string]string) { m[cfgDifferenceMaxMs] = "soon" }},
+		{"non-numeric max.message.bytes", func(m map[string]string) { m[cfgMaxMessageBytes] = "big" }},
+		{"zero max.message.bytes", func(m map[string]string) { m[cfgMaxMessageBytes] = "0" }},
 		{"a key present with a nil value", func(m map[string]string) { delete(m, cfgTimestampType) }},
 	}
 	for _, tc := range cases {
