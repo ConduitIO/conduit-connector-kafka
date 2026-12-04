@@ -24,6 +24,7 @@ import (
 	"github.com/conduitio/conduit-connector-kafka/common"
 	"github.com/conduitio/conduit-connector-kafka/destination"
 	"github.com/matryer/is"
+	"github.com/twmb/franz-go/pkg/kfake"
 )
 
 // recoveryTestConfig is a mirror destination config whose broker is
@@ -87,4 +88,33 @@ func TestMirrorOpenRefusesWithoutRecoveryBound(t *testing.T) {
 		is.True(err != nil)
 		is.True(!errors.Is(err, destination.ErrCodeMirrorRecoveryUnbounded))
 	})
+}
+
+// A refused Open must leave Teardown safe. NewFranzProducer returns a nil
+// *FranzProducer with the error, and assigning that to the Producer interface
+// made d.producer a non-nil interface holding a nil pointer, so the nil check in
+// Teardown passed and Close dereferenced it: the engine tears a connector down
+// after a failed Open, and a refusal (here: the destination topic does not
+// exist, so its configuration cannot be read) became a panic that hid the coded
+// error.
+func TestMirrorTeardownAfterRefusedOpenIsSafe(t *testing.T) {
+	is := is.New(t)
+	c, err := kfake.NewCluster(kfake.NumBrokers(1)) // no destination topic
+	is.NoErr(err)
+	t.Cleanup(c.Close)
+
+	cfg := recoveryTestConfig("10")
+	cfg.Config.Servers = c.ListenAddrs()
+	cfg.BatchBytes = 1000012
+	d := &Destination{config: cfg}
+
+	err = d.Open(context.Background())
+	is.True(err != nil) // refused: the topic's configuration cannot be read
+	t.Logf("Open: %v", err)
+	is.True(errors.Is(err, destination.ErrCodeDestinationTopicMissing) ||
+		errors.Is(err, destination.ErrCodeTopicConfigUnreadable))
+	is.True(d.producer == nil) // nothing half-open is kept
+
+	is.NoErr(d.Teardown(context.Background())) // no panic, a clean close
+	is.NoErr(d.Teardown(context.Background())) // and idempotent
 }

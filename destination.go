@@ -99,10 +99,17 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("failed to dial broker: %w", err)
 	}
 
-	d.producer, err = destination.NewFranzProducer(ctx, d.config)
+	// Assign only on success. NewFranzProducer returns a nil *FranzProducer
+	// with its error, and storing that in the Producer interface gives a
+	// non-nil interface holding a nil pointer: Teardown's nil check passes and
+	// Close dereferences it. The engine tears a connector down after a failed
+	// Open, so a refusal at Open (a coded error the operator needs to read) would
+	// become a panic that hides it.
+	producer, err := destination.NewFranzProducer(ctx, d.config)
 	if err != nil {
 		return fmt.Errorf("failed to create Kafka producer: %w", err)
 	}
+	d.producer = producer
 
 	return nil
 }
@@ -111,7 +118,8 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 	return d.producer.Produce(ctx, records)
 }
 
-// Teardown shuts down the Kafka client.
+// Teardown shuts down the Kafka client. It is safe after an Open that failed
+// at any point: whatever Open did not create is not closed.
 func (d *Destination) Teardown(ctx context.Context) error {
 	if d.producer != nil {
 		err := d.producer.Close(ctx)
