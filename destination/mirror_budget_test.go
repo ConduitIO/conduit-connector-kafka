@@ -545,7 +545,6 @@ func TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs(t *testing.T) {
 
 	// Confirmed writes: partition 0 up to offset 9, partition 1 up to offset 3.
 	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 9})
-	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 5}) // never lowers the maximum
 	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 1, Offset: 3})
 	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 1, Offset: -1}) // an unset offset is ignored
 
@@ -569,4 +568,43 @@ func TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs(t *testing.T) {
 	p.listEndOffsets = listEnds
 	_, err = p.destinationPartitionCount(ctx, "dst")
 	is.True(err != nil)
+}
+
+// Invariant 3: a confirmed offset at or below one this producer already saw
+// confirmed on the same partition cannot happen in an append-only log. It means
+// the topic was dropped and created again (and refilled, possibly by this very
+// pipeline, so the end offsets look fine). The record that showed it is durable
+// and stays acked; every write after it is refused, on every broker.
+func TestMirror_ConfirmedOffsetRegressionIsRefused(t *testing.T) {
+	is := is.New(t)
+	p := &FranzProducer{mirror: true}
+
+	// Monotonic offsets, per partition, are normal; partitions are independent.
+	for _, r := range []*kgo.Record{
+		{Topic: "dst", Partition: 0, Offset: 0},
+		{Topic: "dst", Partition: 0, Offset: 1},
+		{Topic: "dst", Partition: 0, Offset: 2},
+		{Topic: "dst", Partition: 1, Offset: 0},
+		{Topic: "other", Partition: 0, Offset: 0},
+		{Topic: "dst", Partition: 1, Offset: -1}, // unset: ignored
+	} {
+		p.noteWritten(r)
+	}
+	is.NoErr(p.regressedError())
+
+	// The topic restarted at offset 0 on partition 0.
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 0})
+	err := p.regressedError()
+	is.True(errors.Is(err, ErrCodeDestinationTopicRecreated))
+	is.True(strings.Contains(err.Error(), "partition 0"))
+
+	// Sticky, and the first report is kept.
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 3})
+	is.Equal(p.regressedError(), err)
+
+	// The next write is refused before anything is prepared or produced: no
+	// client is needed, and nothing is acked.
+	n, werr := p.Produce(context.Background(), []opencdc.Record{{}})
+	is.True(errors.Is(werr, ErrCodeDestinationTopicRecreated))
+	is.Equal(n, 0)
 }

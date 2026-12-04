@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,11 @@ type FranzProducer struct {
 	// topic and partition, to notice a topic dropped and created again on a
 	// broker that reports no topic IDs (see refreshPartitionCount).
 	written map[string]map[int32]int64
+	// regressed is set once a confirmed offset was not above one this producer
+	// already saw confirmed on the same topic and partition (see noteWritten).
+	// It is sticky: the producer refuses every later write until the pipeline
+	// is restarted. Guarded by partitionsMu.
+	regressed error
 
 	// closeOnce, poisoned and closed implement the bounded produce wait and
 	// make Close idempotent and safe against a concurrent Produce (see
@@ -279,6 +285,14 @@ func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (
 func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Record) (int, error) {
 	if p.poisoned.Load() {
 		return 0, fmt.Errorf("%w: the producer is closed after a produce timeout", errProducerPoisoned)
+	}
+	// Invariant 3: a destination topic found to have been recreated is never
+	// written to again by this producer, and the refusal does not depend on a
+	// refresh interval or on the broker reporting topic IDs.
+	// guard: mirror-offset-regressed-refuse tests=^TestMirror_ConfirmedOffsetRegressionIsRefused$
+	if err := p.regressedError(); err != nil {
+		metricRecordFailures.WithLabelValues(metricCode(err)).Inc()
+		return 0, err
 	}
 
 	// Invariant 7: one deadline, computed once here, covers everything this call
@@ -705,7 +719,25 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 	return count, nil
 }
 
-// noteWritten remembers the highest confirmed offset per destination partition.
+// regressedError returns the sticky error set by noteWritten, or nil.
+func (p *FranzProducer) regressedError() error {
+	p.partitionsMu.Lock()
+	defer p.partitionsMu.Unlock()
+	return p.regressed
+}
+
+// noteWritten remembers the highest confirmed offset per destination partition,
+// and notices a topic dropped and created again from the offsets alone.
+//
+// Invariant 3: an append-only log never confirms an offset at or below one it
+// already confirmed to the same producer on the same partition. A topic that
+// was dropped and created again restarts at offset 0, so the first record
+// written into it after the recreate is such a regression, however fast the
+// pipeline refills the new topic. That is the case the end-offset comparison in
+// checkNotReset cannot see (the new topic grows past the old end offset within
+// one refresh interval), and Redpanda reports no topic IDs to compare. The
+// record that revealed it is durable in the new topic, so its ack is correct;
+// what follows is not: regressed makes every later write fail.
 func (p *FranzProducer) noteWritten(r *kgo.Record) {
 	if r == nil || r.Offset < 0 {
 		return
@@ -720,7 +752,18 @@ func (p *FranzProducer) noteWritten(r *kgo.Record) {
 		m = make(map[int32]int64)
 		p.written[r.Topic] = m
 	}
-	if cur, ok := m[r.Partition]; !ok || r.Offset > cur {
+	cur, ok := m[r.Partition]
+	// guard: mirror-offset-regressed-detect tests=^TestMirror_ConfirmedOffsetRegressionIsRefused$
+	if ok && r.Offset <= cur && p.regressed == nil {
+		p.regressed = fmt.Errorf("%w: topic %q partition %d confirmed a record at offset %d, but this pipeline "+
+			"already wrote up to offset %d: the topic was dropped and created again (or truncated) while the "+
+			"pipeline was running, and it no longer holds what was mirrored before (config path: mirror). "+
+			"Re-seed it: reset the source consumer group to the earliest retained offset and restart the pipeline, "+
+			"or restart it to accept the new, partial topic",
+			ErrCodeDestinationTopicRecreated, r.Topic, r.Partition, r.Offset, cur)
+		return
+	}
+	if !ok || r.Offset > cur {
 		m[r.Partition] = r.Offset
 	}
 }
@@ -748,7 +791,15 @@ func (p *FranzProducer) checkNotReset(ctx context.Context, topic string) error {
 	if err != nil {
 		return fmt.Errorf("failed to read the end offsets of topic %q: %w", topic, err)
 	}
-	for partition, max := range written {
+	// Sorted, so the partition named in the error is the lowest one that
+	// fails and does not change from run to run (map order is random).
+	partitions := make([]int32, 0, len(written))
+	for partition := range written {
+		partitions = append(partitions, partition)
+	}
+	slices.Sort(partitions)
+	for _, partition := range partitions {
+		max := written[partition]
 		end, ok := ends.Lookup(topic, partition)
 		if !ok || end.Err != nil {
 			return fmt.Errorf("failed to read the end offset of topic %q partition %d: %v", topic, partition, end.Err)

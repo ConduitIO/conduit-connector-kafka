@@ -219,6 +219,83 @@ func TestMirror_Integration_RecreatedDestinationTopicIsRefused(t *testing.T) {
 	is.Equal(countRecords(t, topic), 0) // nothing was written to the new topic
 }
 
+// recreateTopic drops topic and creates it again with the same settings,
+// waiting out the broker finishing the delete.
+func recreateTopic(t *testing.T, topic string, partitions int32) {
+	t.Helper()
+	is := is.New(t)
+	ctx := context.Background()
+	withAdmin(t, func(adm *kadm.Client) {
+		_, err := adm.DeleteTopics(ctx, topic)
+		is.NoErr(err)
+	})
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var created bool
+		withAdmin(t, func(adm *kadm.Client) {
+			resp, err := adm.CreateTopic(ctx, partitions, 1, map[string]*string{"retention.ms": ptr("-1")}, topic)
+			created = err == nil && resp.Err == nil
+		})
+		if created {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("could not create the topic again")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// The destination topic is dropped and created again while the pipeline keeps
+// writing to it, as a live pipeline does. The pipeline's own writes refill the
+// new topic, so an end-offset comparison (the only detector on Redpanda, which
+// reports no topic IDs) is blind to it: at v25.1.5 the reviewer wrote 123
+// records into the new topic and the 3 earlier ones were gone, with no error.
+//
+// What no append-only log can do is hand out an offset at or below one this
+// producer already saw confirmed. The first write after the recreate does, so
+// it is detected on that write, long before the 10s refresh interval, on both
+// brokers. Invariant 3.
+func TestMirror_Integration_RecreatedTopicRefilledByPipelineIsRefused(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	topic := "mirror-refilled-" + uuid.NewString()
+	createTopicWithConfig(t, topic, 1, map[string]string{"retention.ms": "-1"})
+	dst := openMirrorDestination(t, topic, nil)
+
+	for i := 1; i <= 3; i++ {
+		n, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), i)})
+		is.NoErr(err)
+		is.Equal(n, 1)
+	}
+
+	recreateTopic(t, topic, 1)
+
+	// One record every 200ms, well inside the 10s refresh interval.
+	start := time.Now()
+	var acked int
+	var werr error
+	for i := 4; time.Since(start) < 25*time.Second; i++ {
+		n, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), i)})
+		acked += n
+		if err != nil {
+			werr = err
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Logf("refused after %s, %d record(s) acked into the new topic", time.Since(start), acked)
+	is.True(werr != nil) // never detected: the records were silently diverted
+	is.True(errors.Is(werr, destination.ErrCodeDestinationTopicRecreated))
+	is.True(time.Since(start) < 8*time.Second) // before any refresh interval could have caught it
+	is.True(acked <= 1)                        // only the record that revealed the recreate
+	is.True(countRecords(t, topic) <= 1)
+
+	// And it keeps failing: the pipeline has to be restarted to accept the topic.
+	_, err := dst.Write(ctx, []opencdc.Record{mirrorRecord(topic, 0, time.Now(), 100)})
+	is.True(errors.Is(err, destination.ErrCodeDestinationTopicRecreated))
+}
+
 func ptr(s string) *string { return &s }
 
 // DescribeConfigs denied by an ACL cannot be run here: the test brokers have no
