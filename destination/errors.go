@@ -41,6 +41,13 @@ var (
 	ErrCodeMirrorKeyNullnessUnknown  = errors.New("KAFKA_MIRROR_KEY_NULLNESS_UNKNOWN")
 	ErrCodeProduceTimeout            = errors.New("KAFKA_PRODUCE_TIMEOUT")
 
+	// Record failures for message plans (Debezium-compatible output).
+	ErrCodePlanInvalid             = errors.New("KAFKA_PLAN_INVALID")
+	ErrCodeAcksRequired            = errors.New("KAFKA_ACKS_REQUIRED")
+	ErrCodeMessageTooLarge         = errors.New("KAFKA_MESSAGE_TOO_LARGE")
+	ErrCodeDebeziumRecordUnencoded = errors.New("KAFKA_DEBEZIUM_RECORD_UNENCODED")
+	ErrCodePlanWithMirror          = errors.New("KAFKA_PLAN_WITH_MIRROR")
+
 	// Metric names. The SDK has no connector metrics API yet, so they are
 	// reported as structured log fields with these names.
 	MetricPostEnqueueErrors = "kafka_destination_post_enqueue_errors_total"

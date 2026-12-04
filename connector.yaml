@@ -79,6 +79,43 @@ specification:
     - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
       destination (defaults to 0, no limit)
 
+    ### Message plans
+
+    A record whose metadata has `kafka.messages.version` is a message plan, not one
+    Kafka message. Its `.Payload.After` holds a frame of the messages to produce for
+    it, written by the `debezium.encode` processor of Conduit's Debezium-compatible
+    output, which turns one change into the messages Debezium would write: a delete
+    and its tombstone, or the delete, tombstone and create of a primary-key change.
+    The frame is `{"version":1,"messages":[{"topic","key","value","headers"}, ...]}`
+    with base64 `key`, `value` and header values; `null` means a null key, a
+    tombstone value or a header with no value, which is not the same as empty.
+
+    The destination produces every message of the plan, each to its own topic with
+    its own key, value and headers, and acks the record only when the broker has
+    confirmed all of them. If any message fails the record is not acked and the
+    whole plan is written again on retry, so consumers can see the first messages
+    twice (at-least-once). The destination fails the record, before producing any of
+    its messages, when:
+
+    - `acks` is not `all` (`KAFKA_ACKS_REQUIRED`): the messages of one change keep
+      their order in a partition only with `acks=all` and idempotent writes;
+    - the frame is malformed, has an unknown version, a bad base64 value or an
+      invalid topic (`KAFKA_PLAN_INVALID`);
+    - a message could exceed `batchBytes` on the wire (`KAFKA_MESSAGE_TOO_LARGE`),
+      so a later message of the plan can never fail after an earlier one was
+      written; the check is an upper bound a few dozen bytes above the real size, so
+      a message that close to the limit is refused too: raise `batchBytes`;
+    - `mirror` is on (`KAFKA_PLAN_WITH_MIRROR`).
+
+    A record that still carries `debezium.*` metadata but no plan marker, a typed
+    record that skipped `debezium.encode`, is refused with
+    `KAFKA_DEBEZIUM_RECORD_UNENCODED` instead of being written to a topic as an
+    ordinary message.
+
+    The parameter `conduit.capability.messages.version` is a capability marker the
+    engine reads to tell that this destination understands plans. It can only be set
+    to its default.
+
     ## Delivery semantics
 
     These are the guarantees that the connector's CI checks with the SDK
@@ -504,6 +541,18 @@ specification:
         validations:
           - type: inclusion
             value: none,gzip,snappy,lz4,zstd
+      - name: conduit.capability.messages.version
+        description: |-
+          MessagesCapability declares that this destination reads message plans
+          (records marked kafka.messages.version, written by debezium.encode). It
+          is a capability marker, not a setting: the engine reads its declared
+          default to decide whether a pipeline-level debezium.encode may feed this
+          destination, so it can only be set to that default.
+        type: string
+        default: "1"
+        validations:
+          - type: inclusion
+            value: "1"
       - name: deliveryTimeout
         description: DeliveryTimeout for write operation performed by the Writer.
         type: duration
