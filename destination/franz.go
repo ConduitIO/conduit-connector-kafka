@@ -527,6 +527,9 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 }
 
 func (p *FranzProducer) Close(_ context.Context) error {
+	if p == nil {
+		return nil // never created: nothing to close
+	}
 	p.poisoned.Store(true)
 	p.closeOnce.Do(func() {
 		close(p.closed)
