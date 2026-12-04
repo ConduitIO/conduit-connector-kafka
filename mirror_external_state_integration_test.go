@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -305,17 +306,29 @@ func TestMirror_Integration_RecreatedTopicRefilledByPipelineIsRefused(t *testing
 // broker.
 func brokerReportsTopicIDs(t *testing.T) bool {
 	t.Helper()
-	is := is.New(t)
-	topic := "mirror-capability-" + uuid.NewString()
-	createTopicWithConfig(t, topic, 1, nil)
-	var id kadm.TopicID
-	withAdmin(t, func(adm *kadm.Client) {
-		md, err := adm.Metadata(context.Background(), topic)
-		is.NoErr(err)
-		id = md.Topics[topic].ID
+	capabilityOnce.Do(func() {
+		topic := "mirror-capability-" + uuid.NewString()
+		createTopicWithConfig(t, topic, 1, nil)
+		// Poll: a broker that supports topic IDs can answer a topic it has
+		// only just created before its metadata carries the ID.
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			withAdmin(t, func(adm *kadm.Client) {
+				if md, err := adm.Metadata(context.Background(), topic); err == nil && md.Topics[topic].ID != (kadm.TopicID{}) {
+					capabilityIDs = true
+				}
+			})
+			if capabilityIDs {
+				return
+			}
+		}
 	})
-	return id != kadm.TopicID{}
+	return capabilityIDs
 }
+
+var (
+	capabilityOnce sync.Once
+	capabilityIDs  bool
+)
 
 // unverifiableRecreationOptIn is the loudly named option a mirror needs on a
 // broker that reports no topic IDs, and nothing on one that does.
@@ -364,7 +377,9 @@ func TestMirror_Integration_NoTopicIDsIsRefusedAtOpen(t *testing.T) {
 	createTopicWithConfig(t, topic, 1, map[string]string{"retention.ms": "-1"})
 
 	_, err := openMirrorDestinationRaw(t, topic, nil)
-	is.True(errors.Is(err, destination.ErrCodeMirrorRecreationUnverifiable))
+	if !errors.Is(err, destination.ErrCodeMirrorRecreationUnverifiable) {
+		t.Fatalf("expected KAFKA_MIRROR_RECREATION_UNVERIFIABLE at Open, got: %v", err)
+	}
 	t.Logf("refused at Open: %v", err)
 
 	// With the named opt-in it runs and writes.
