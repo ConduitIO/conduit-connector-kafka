@@ -61,6 +61,10 @@ type FranzProducer struct {
 	now                       func() time.Time
 	allowUncheckedTopicConfig bool
 	refreshInterval           time.Duration
+	refreshMaxFailures        int
+	batchBytes                int32
+	partitionWait             time.Duration
+	maxMessageBytesOverride   int32
 	topicCfgMu                sync.Mutex
 	topicCfgs                 map[string]cachedTopicConfig
 	uncheckedWarned           map[string]time.Time
@@ -155,6 +159,9 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 		now:                       time.Now,
 		allowUncheckedTopicConfig: cfg.AllowUncheckedTopicConfig,
 		refreshInterval:           cfg.TopicConfigRefreshInterval,
+		refreshMaxFailures:        cfg.TopicConfigRefreshMaxFailures,
+		batchBytes:                cfg.BatchBytes,
+		maxMessageBytesOverride:   cfg.MaxMessageBytesOverride,
 		topicCfgs:                 make(map[string]cachedTopicConfig),
 		uncheckedWarned:           make(map[string]time.Time),
 		partitions:                make(map[string]int32),
@@ -272,10 +279,19 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		results[i] = errNotResolved
 	}
 
+	// Invariant 7: one deadline covers the enqueue loop as well as the wait.
+	// Client.Produce blocks while the client buffer is full (a dead broker, a
+	// stalled partition), and only the context it is given bounds that, so
+	// without this a Write could stall past produceTimeout with nothing to end
+	// it. The deadline never reads Record.Timestamp.
+	deadline := time.Now().Add(p.produceTimeout)
+	enqueueCtx, cancelEnqueue := context.WithDeadline(ctx, deadline)
+	defer cancelEnqueue()
+
 	var wg csync.WaitGroup
 	for i, rec := range prepared {
 		wg.Add(1)
-		p.client.Produce(ctx, rec, func(r *kgo.Record, err error) {
+		p.client.Produce(enqueueCtx, rec, func(r *kgo.Record, err error) {
 			results[i] = err
 			if err != nil {
 				p.recordPostEnqueueError(ctx, r, err)
@@ -292,7 +308,7 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 	defer stopFlush()
 	go p.unlinger(flushCtx)
 
-	waitErr := p.wait(ctx, &wg)
+	waitErr := p.wait(ctx, &wg, deadline)
 	if waitErr != nil {
 		// The wait ended without every promise resolving. Poison and close so
 		// the remaining promises resolve at once, then nack from the first
@@ -338,14 +354,14 @@ func (p *FranzProducer) unlinger(ctx context.Context) {
 
 // wait blocks until every callback has run, produceTimeout expires, the caller
 // context is done, or the producer is closed.
-func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup) error {
+func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup, deadline time.Time) error {
 	done := make(chan struct{})
 	go func() {
 		(*sync.WaitGroup)(wg).Wait()
 		close(done)
 	}()
 
-	timer := time.NewTimer(p.produceTimeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 
 	select {
@@ -449,7 +465,7 @@ func (p *FranzProducer) prepareMirrorRecord(ctx context.Context, r opencdc.Recor
 	if err := p.checkMirrorPartition(ctx, r, rec.Topic, rec.Partition); err != nil {
 		return nil, err
 	}
-	if err := p.checkMirrorTopicConfig(ctx, rec.Topic, rec.Timestamp); err != nil {
+	if err := p.checkMirrorTopicConfig(ctx, rec.Topic, rec); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -474,16 +490,55 @@ func (p *FranzProducer) checkMirrorPartition(ctx context.Context, r opencdc.Reco
 	}
 
 	if partition >= count {
-		// Refresh once: the topic may have been grown while the pipeline runs.
+		// The topic may have been grown while the pipeline runs: ask the broker.
 		if fresh, err := p.refreshPartitionCount(ctx, topic); err == nil {
 			count = fresh
 		}
 		if partition >= count {
-			return fmt.Errorf("%w: partition %d is out of range for topic %q with %d partitions",
+			return fmt.Errorf("%w: partition %d is out of range for topic %q with %d partitions "+
+				"(config path: mirror); create the topic with at least as many partitions as the source, or turn mirror off",
 				ErrCodePartitionOutOfRange, partition, topic, count)
+		}
+		// The broker has the partition, but the client's own metadata learns of
+		// it asynchronously (franz-go's MetadataMinAge is 5s) and a manual
+		// partitioner fails a record for a partition the client does not know.
+		// Force a refresh and wait, bounded, until the client knows it.
+		if err := p.waitForClientPartition(ctx, topic, partition); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// partitionWait bounds waitForClientPartition.
+const partitionWait = 10 * time.Second
+
+// waitForClientPartition forces a client metadata refresh and waits up to
+// partitionWait for the client to know the partition. Past that the record
+// fails with KAFKA_PARTITION_OUT_OF_RANGE.
+func (p *FranzProducer) waitForClientPartition(ctx context.Context, topic string, partition int32) error {
+	wait := p.partitionWait
+	if wait <= 0 {
+		wait = partitionWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		p.client.ForceMetadataRefresh()
+		// PartitionLeader reports a partition the client has not loaded as
+		// leader -1 with a nil error.
+		if leader, _, err := p.client.PartitionLeader(topic, partition); err == nil && leader >= 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: partition %d of topic %q exists on the broker but this client did not learn of it "+
+				"within %s (config path: mirror); retry, the record is not lost", ErrCodePartitionOutOfRange, partition, topic, wait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func (p *FranzProducer) destinationPartitionCount(ctx context.Context, topic string) (int32, error) {
