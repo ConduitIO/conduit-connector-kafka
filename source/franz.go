@@ -43,6 +43,12 @@ type FranzConsumer struct {
 	pendingErr error
 
 	retryGroupJoinErrors bool
+
+	// monitor stops the consumer when a source topic is recreated while it
+	// runs. See stateMonitor.
+	monitor *stateMonitor
+	// stopMonitor ends the monitor's goroutine.
+	stopMonitor context.CancelFunc
 }
 
 // maxConsumeNPrealloc bounds the slice ConsumeN preallocates. The batch size
@@ -106,9 +112,33 @@ func (c *kgoClient) PartitionCount(ctx context.Context, topic string) (int32, er
 
 var _ Consumer = (*FranzConsumer)(nil)
 
-func NewFranzConsumer(ctx context.Context, cfg Config) (*FranzConsumer, error) {
+// ConsumerOption customises NewFranzConsumer.
+type ConsumerOption func(*consumerOptions)
+
+type consumerOptions struct {
+	baseline      Baseline
+	checkInterval time.Duration
+}
+
+// WithBaseline sets the topic IDs the running consumer compares against, as
+// returned by Preflight.
+func WithBaseline(b Baseline) ConsumerOption {
+	return func(o *consumerOptions) { o.baseline = b }
+}
+
+// withCheckInterval sets how often the state monitor checks, for tests.
+func withCheckInterval(d time.Duration) ConsumerOption {
+	return func(o *consumerOptions) { o.checkInterval = d }
+}
+
+func NewFranzConsumer(ctx context.Context, cfg Config, copts ...ConsumerOption) (*FranzConsumer, error) {
+	co := consumerOptions{checkInterval: stateCheckInterval}
+	for _, o := range copts {
+		o(&co)
+	}
 	// Host dialer (if any) is read from ctx and installed on the client.
-	opts := cfg.FranzClientOpts(ctx, sdk.Logger(ctx))
+	base := cfg.FranzClientOpts(ctx, sdk.Logger(ctx))
+	opts := append([]kgo.Opt{}, base...)
 	opts = append(opts, []kgo.Opt{
 		kgo.ConsumerGroup(cfg.GroupID),
 		kgo.ConsumeTopics(cfg.Topics...),
@@ -127,11 +157,29 @@ func NewFranzConsumer(ctx context.Context, cfg Config) (*FranzConsumer, error) {
 	}
 	client := &kgoClient{Client: cl}
 
+	monitor := newStateMonitor(verifier{
+		adm: kadm.NewClient(cl),
+		recordAt: func(ctx context.Context, topic string, partition int32, offset int64) (*kgo.Record, error) {
+			return fetchRecordAt(ctx, base, topic, partition, offset)
+		},
+	}, co.baseline.TopicIDs, co.checkInterval, co.baseline.Resumed)
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	go monitor.run(monitorCtx)
+
+	acker := newBatchAcker(ctx, client, cfg.CommitOffsetsSize, cfg.CommitOffsetsDelay)
+	// Invariant 2: never commit offsets for a topic that is no longer the one
+	// the records were read from; the commit would overwrite the group's state
+	// with offsets of a different log.
+	// guard: source-commit-gate tests=^TestFranzConsumer_RecreatedTopicIsNotCommitted$
+	acker.gate = monitor.Err
+
 	return &FranzConsumer{
 		client:               client,
-		acker:                newBatchAcker(ctx, client, cfg.CommitOffsetsSize, cfg.CommitOffsetsDelay),
+		acker:                acker,
 		iter:                 &kgo.FetchesRecordIter{}, // empty iterator is done
 		retryGroupJoinErrors: cfg.RetryGroupJoinErrors,
+		monitor:              monitor,
+		stopMonitor:          stopMonitor,
 	}, nil
 }
 
@@ -149,7 +197,13 @@ func (c *FranzConsumer) Consume(ctx context.Context) (*Record, error) {
 		}
 	}
 	for c.iter.Done() {
-		fetches := c.client.PollFetches(ctx)
+		fetches := c.poll(ctx)
+		// Invariants 1 to 3: a topic recreated under the same name ends the
+		// read, whatever the poll returned.
+		// guard: source-monitor-stops-read tests=^TestStateMonitor_RecreatedTopicStopsConsumer$
+		if err := c.monitor.Err(); err != nil {
+			return nil, err
+		}
 		if err := c.fetchErr(ctx, fetches); err != nil {
 			return nil, err
 		}
@@ -234,11 +288,26 @@ func (c *FranzConsumer) takePendingErr() error {
 	return err
 }
 
+// poll polls fetches, and returns early when the state monitor finds that the
+// topic was recreated, so a consumer blocked on a topic that now yields
+// nothing still stops.
+func (c *FranzConsumer) poll(ctx context.Context) kgo.Fetches {
+	if c.monitor == nil {
+		return c.client.PollFetches(ctx)
+	}
+	pollCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(c.monitor.failedCtx, cancel)
+	defer stop()
+	return c.client.PollFetches(pollCtx)
+}
+
 // take makes fetches the current batch: its records become the iterator and
 // are handed to the acker in the same order (see ConsumeN).
 func (c *FranzConsumer) take(fetches kgo.Fetches) {
 	c.iter = fetches.RecordIter()
 	c.acker.Records(fetches.Records()...)
+	c.monitor.observe(fetches)
 }
 
 // fetchErr returns the error to surface for fetches, or nil when the fetch
@@ -279,6 +348,9 @@ func (c *FranzConsumer) Ack(ctx context.Context) error {
 func (c *FranzConsumer) Close(ctx context.Context) error {
 	var multierr []error
 
+	if c.stopMonitor != nil {
+		c.stopMonitor()
+	}
 	if err := c.acker.Flush(ctx); err != nil {
 		multierr = append(multierr, err)
 	}
@@ -293,6 +365,10 @@ type batchAcker struct {
 
 	batchSize  int
 	batchDelay time.Duration
+
+	// gate, when set, is asked before every commit; a non-nil error is
+	// returned instead of committing.
+	gate func() error
 
 	curBatchIndex int
 	records       []*kgo.Record
@@ -356,6 +432,11 @@ func (a *batchAcker) Flush(ctx context.Context) error {
 
 	if a.curBatchIndex == 0 {
 		return nil // nothing to flush
+	}
+	if a.gate != nil {
+		if err := a.gate(); err != nil {
+			return fmt.Errorf("refusing to commit offsets: %w", err)
+		}
 	}
 
 	err := a.client.CommitRecords(ctx, a.records[:a.curBatchIndex]...)

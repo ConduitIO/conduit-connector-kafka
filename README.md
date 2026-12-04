@@ -102,13 +102,26 @@ hold.
   records with the same key (which Kafka keeps in one partition) arrive in the
   order they were written. Re-delivery after a restart repeats a suffix of each
   partition, in order. There is no order between partitions.
-- **Resume uses the consumer group**, not the offset in the Conduit position.
-  If the group's committed offsets are gone (the group was deleted, or the
-  pipeline was stopped longer than the broker's `offsets.retention.minutes`,
-  7 days by default), the source starts where `readFromBeginning` says: from
-  the beginning of the topic (re-delivery), or from the end, which **skips the
-  records written while the pipeline was stopped**. Use
-  `readFromBeginning: true` where skipping is not acceptable.
+- **Resume is checked against Conduit's position.** Before it joins the
+  consumer group, the source compares the stored position with the topic and
+  the group, and refuses to start (an error with a stable code, the config key
+  and a fix) when they are no longer what the position was read from:
+  `KAFKA_SOURCE_TOPIC_RECREATED` (the topic was deleted and created again;
+  detected by topic ID on Apache Kafka, by end offset and by the record at the
+  position on brokers without IDs such as Redpanda), `KAFKA_SOURCE_TOPIC_MISSING`,
+  `KAFKA_SOURCE_POSITION_BELOW_LOG_START` (records between the position and the
+  log start were deleted by retention before they were read),
+  `KAFKA_SOURCE_GROUP_OFFSETS_MISSING` (the group was deleted or its offsets
+  expired) and `KAFKA_SOURCE_GROUP_OFFSET_AHEAD` (someone moved the group
+  forward, which would skip records). `KAFKA_SOURCE_STATE_UNVERIFIABLE` means
+  the brokers could not answer, and Conduit retries. A group behind the
+  position is normal after a crash and re-delivers. A topic recreated while
+  the pipeline runs stops the source within about 10 seconds. To start from the
+  broker's current state on purpose, set `allowSourceReset: true` for one
+  restart, then remove it: it is unsafe, records can be skipped or delivered
+  again. Checks cover the partition of the stored position; a reset of another
+  partition's group offset is not detected. See
+  `docs/design-documents/20261203-source-external-state.md`.
 - **Restart after a crash can pause.** The crashed instance stays a member of
   the consumer group until the broker's session timeout expires (45s by
   default), and the partitions it held are not consumed until then.
@@ -270,6 +283,22 @@ pipelines:
           # Type: string
           # Required: yes
           topics: ""
+          # AllowSourceReset is UNSAFE. On restart the source refuses to
+          # continue when the topic or the consumer group is no longer what
+          # Conduit's stored position was read from: the topic was deleted and
+          # created again, the records after the position were deleted by
+          # retention, or the group's committed offset was deleted or moved
+          # ahead of the position (error codes KAFKA_SOURCE_TOPIC_RECREATED,
+          # KAFKA_SOURCE_TOPIC_MISSING, KAFKA_SOURCE_POSITION_BELOW_LOG_START,
+          # KAFKA_SOURCE_GROUP_OFFSETS_MISSING and
+          # KAFKA_SOURCE_GROUP_OFFSET_AHEAD). Setting this to true accepts the
+          # broker's current state instead: the source continues from the
+          # group's committed offset or, with none, from readFromBeginning.
+          # Records can be skipped or delivered a second time. Use it once, for
+          # an intended reset, then remove it.
+          # Type: bool
+          # Required: no
+          allowSourceReset: "false"
           # CACert is the Kafka broker's certificate.
           # Type: string
           # Required: no

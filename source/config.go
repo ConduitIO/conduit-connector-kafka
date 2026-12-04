@@ -51,6 +51,19 @@ type Config struct {
 	// with the destination's mirror option to preserve header, partition and
 	// timestamp across a Kafka-to-Kafka copy.
 	EmitMirrorMetadata bool `json:"emitMirrorMetadata"`
+	// AllowSourceReset is UNSAFE. On restart the source refuses to continue
+	// when the topic or the consumer group is no longer what Conduit's stored
+	// position was read from: the topic was deleted and created again, the
+	// records after the position were deleted by retention, or the group's
+	// committed offset was deleted or moved ahead of the position (error codes
+	// KAFKA_SOURCE_TOPIC_RECREATED, KAFKA_SOURCE_TOPIC_MISSING,
+	// KAFKA_SOURCE_POSITION_BELOW_LOG_START, KAFKA_SOURCE_GROUP_OFFSETS_MISSING
+	// and KAFKA_SOURCE_GROUP_OFFSET_AHEAD). Setting this to true accepts the
+	// broker's current state instead: the source continues from the group's
+	// committed offset or, with none, from readFromBeginning. Records can be
+	// skipped or delivered a second time. Use it once, for an intended reset,
+	// then remove it.
+	AllowSourceReset bool `json:"allowSourceReset"`
 }
 
 func (c *Config) Validate(ctx context.Context) error {
