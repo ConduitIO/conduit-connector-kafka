@@ -239,7 +239,12 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 	for i, r := range records {
 		rec, err := p.prepareRecord(ctx, r)
 		if err != nil {
-			return i, fmt.Errorf("failed to prepare record: %w", err)
+			// Invariant 1: nothing has been handed to the client yet (every
+			// record is prepared before the first Produce), so no record in
+			// this batch is written. Returning i would make the SDK ack
+			// records[:i], which were never produced.
+			// guard: mirror-prepare-failure-acks-nothing tests=TestFranzProducer_Mirror_PrepareFailureAcksNothing
+			return 0, fmt.Errorf("failed to prepare record %d: %w", i, err)
 		}
 		prepared[i] = rec
 	}
