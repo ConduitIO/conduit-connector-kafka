@@ -385,6 +385,26 @@ func (p *FranzProducer) openMirrorChecks(ctx context.Context) error {
 	if !p.mirror {
 		return nil
 	}
+	if p.getTopic == nil && !p.allowUnverifiableRecreation {
+		// Whether a recreated topic could be noticed is a property of the broker
+		// and is known now: refuse before any record is mirrored. A templated
+		// topic is checked when its first record arrives (refreshPartitionCount).
+		td, err := p.readTopicDetail(ctx, p.defaultTopic)
+		if err != nil {
+			return err
+		}
+		if err := p.checkRecreationVerifiable(p.defaultTopic, td.ID); err != nil {
+			return err
+		}
+	}
+	if p.allowUnverifiableRecreation {
+		sdk.Logger(ctx).Warn().
+			Str("topic", p.defaultTopic).
+			Msg("allowUnverifiableRecreation is set: if the broker reports no topic ID, a destination topic dropped " +
+				"and created again while the pipeline runs and then refilled by another producer is NOT detected, " +
+				"and the records mirrored before are lost with no error. A recreate that only this pipeline " +
+				"refills is still detected, best effort")
+	}
 	if p.allowUncheckedTopicConfig {
 		p.noteUncheckedTopicConfig(ctx, p.defaultTopic)
 		return nil

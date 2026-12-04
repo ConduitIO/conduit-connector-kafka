@@ -39,6 +39,32 @@ the same names are log fields there.
   retention, timestamp type and bounds fit the records you mirror, and it is logged at WARN at start and at every
   refresh and shown by `kafka_destination_unchecked_topic_config`.
 
+### `KAFKA_MIRROR_RECREATION_UNVERIFIABLE`
+
+- **Symptom.** `Open` fails (a templated topic: the first record for it fails). The message names the topic.
+- **Diagnosis.** Mirror mode must be able to notice that the destination topic was dropped and created again while
+  the pipeline runs, because the mirror continues from the source's committed offset and the destination would
+  silently lack everything mirrored before. The only signal that holds however the new topic is filled is the topic
+  ID, which needs Metadata v10 or later. This broker answers a zero ID for the topic (Redpanda v25.1.5 does: it
+  advertises Metadata up to v8 and the response carries `00000000-0000-0000-0000-000000000000`). The connector
+  decides on that capability, never on the broker's name. Without an ID the offsets are the only evidence, and they
+  cannot tell a recreated topic that another producer already filled apart from a normal one.
+- **Remediation.** Prefer a broker that reports topic IDs. Otherwise set `allowUnverifiableRecreation: "true"`: it
+  asserts that nothing else drops, recreates and writes to the destination topic while the pipeline runs. With it, a
+  recreate that only this pipeline refills is still detected on the first write after it (best effort), and a WARN is
+  logged at start. The known limit it accepts: a recreate followed by writes from another producer past what this
+  pipeline wrote is not detected, and the earlier records are lost with no error
+  (`TestMirror_Integration_PrefilledRecreatedTopicIsAKnownLimit` keeps it as an expected failure).
+
+### `KAFKA_DESTINATION_TOPIC_RECREATED`
+
+- **Symptom.** Every write fails with this code until the pipeline is restarted.
+- **Diagnosis.** The destination topic was dropped and created again (or truncated) while the pipeline ran: its topic
+  ID changed, a confirmed offset went backwards, or a partition ends below what the pipeline wrote. The records
+  mirrored before are not in the new topic.
+- **Remediation.** Re-seed: reset the source consumer group to the earliest retained offset and restart. Restarting
+  without that accepts the new, partial topic as the baseline.
+
 ### `KAFKA_DESTINATION_TOPIC_MISSING`
 
 - **Symptom.** `Open` (static topic) or the first record for a templated topic fails.
@@ -46,11 +72,11 @@ the same names are log fields there.
   count.
 - **Remediation.** Create the topic with at least as many partitions as the source.
 
-### Config validation: `KAFKA_MIRROR_ACKS`, `KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP`, `KAFKA_MIRROR_FORMAT_SET`, `KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE`, `KAFKA_TOPIC_CONFIG_REFRESH_INTERVAL_OUT_OF_RANGE`, `KAFKA_ALLOW_UNCHECKED_TOPIC_CONFIG_NEEDS_MIRROR`
+### Config validation: `KAFKA_MIRROR_ACKS`, `KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP`, `KAFKA_MIRROR_FORMAT_SET`, `KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE`, `KAFKA_TOPIC_CONFIG_REFRESH_INTERVAL_OUT_OF_RANGE`, `KAFKA_ALLOW_UNCHECKED_TOPIC_CONFIG_NEEDS_MIRROR`, `KAFKA_ALLOW_UNVERIFIABLE_RECREATION_NEEDS_MIRROR`
 
 - **Remediation.** The message names the option: `mirror` needs `acks: all`, no `deliveryTimeout`, no
   `sdk.record.format`; `produceTimeout` is between 30s and 1h; `topicConfigRefreshInterval` is at least 10s;
-  `allowUncheckedTopicConfig` needs `mirror`.
+  `allowUncheckedTopicConfig` and `allowUnverifiableRecreation` need `mirror`.
 
 ## Refused per record
 
@@ -88,3 +114,33 @@ before any is enqueued). The engine recovers and retries; a code that does not h
   still retains, and restart. If the source has already expired records the destination held, a full re-seed is
   not possible: choose between keeping the out-of-order partition (consumers must tolerate it) and re-seeding what
   is left.
+
+## External-state catalogue
+
+What can happen to the systems behind a mirror while Conduit is not looking, what the connector does, and the test
+that pins it. "Runs" lists where the test runs (Apache Kafka and Redpanda in CI, `kfake` in-process, or unit).
+
+| What happens | What the connector does | Test | Runs |
+| --- | --- | --- | --- |
+| Destination retention shorter than a record's age | Refuses the record (`KAFKA_TIMESTAMP_OLDER_THAN_RETENTION`), writes nothing | `TestMirror_Integration_RetentionShorterThanRecordAgeIsRefused` | Kafka, Redpanda |
+| Destination topic is `LogAppendTime` | Refuses the record (`KAFKA_TIMESTAMP_TYPE_LOG_APPEND`) | `TestMirror_Integration_LogAppendTimeTopicIsRefused` | Kafka, Redpanda |
+| Destination topic dropped and created again while running | Refused on the first write after the recreate (`KAFKA_DESTINATION_TOPIC_RECREATED`), on every broker, however fast the pipeline refills the new topic. The detector is the confirmed offset: an append-only log never confirms an offset at or below one this pipeline already saw confirmed on the same partition, and a recreated topic restarts at 0. The record that revealed it is durable and acked; every later write fails until the pipeline is restarted. That needs the broker to be able to verify a recreate (a topic ID, see `KAFKA_MIRROR_RECREATION_UNVERIFIABLE`); a broker that reports none refuses at Open unless `allowUnverifiableRecreation` is set. Two slower detectors back it up at each `topicConfigRefreshInterval` (default 5m): the topic ID (Apache Kafka; Redpanda v25.1.5 reports none) and the end offsets (a partition that ends below what was written, which catches a recreated partition this pipeline has not written to since). A restart accepts the new, partial topic as the baseline: re-seed instead if the destination must hold everything | `TestMirror_Integration_RecreatedTopicRefilledByPipelineIsRefused`, `TestMirror_ConfirmedOffsetRegressionIsRefused`, `TestMirror_Integration_RecreatedDestinationTopicIsRefused`, `TestMirror_DestinationTopicRecreatedIsRefused`, `TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs` | Kafka, Redpanda, unit |
+| Broker reports no topic ID for the destination topic (decided on the capability, not the vendor) | Refuses at Open (`KAFKA_MIRROR_RECREATION_UNVERIFIABLE`). With `allowUnverifiableRecreation` it runs, with a WARN, and detects a recreate that only this pipeline refills. **Known limit, an expected failure:** a recreated topic refilled by another producer past what was written is not detected | `TestMirror_NoTopicIDRefusedUnlessAccepted`, `TestMirror_Integration_NoTopicIDsIsRefusedAtOpen`, `TestMirror_Integration_TopicIDsNeedNoOptIn`, `TestMirror_Integration_PrefilledRecreatedTopicIsAKnownLimit` | unit; integration on whichever broker applies (skipped where it does not) |
+| Destination topic dropped, not yet created again | A produce error `UNKNOWN_TOPIC_OR_PARTITION` drops the cached partition count and topic config; the next record fails `KAFKA_DESTINATION_TOPIC_MISSING` | `TestMirror_PartitionCountCacheExpires` | kfake |
+| Destination topic grown or shrunk | The cached count expires after one interval; a record for a partition that no longer exists is refused (`KAFKA_PARTITION_OUT_OF_RANGE`) | `TestMirror_PartitionCountCacheExpires`, `TestFranzProducer_Mirror_GrownTopic` | kfake |
+| `retention.ms`, timestamp type or size limit changed | Seen within one interval, or at once after a broker `INVALID_TIMESTAMP` or `MESSAGE_TOO_LARGE`; an unreadable config refuses | `TestTopicConfig_NoStaleConfigServed`, `TestMirror_MessageTooLargeInvalidatesTheTopicConfig` | unit |
+| `DESCRIBE_CONFIGS` denied by an ACL | Refuses (`KAFKA_TOPIC_CONFIG_UNREADABLE`) | `TestMirrorRefusesWhenDescribeConfigsDenied` (constructed errors) | unit. The real-broker test is skipped: the test brokers have no authorizer |
+| Destination broker unreachable or paused mid-batch | `KAFKA_PRODUCE_TIMEOUT`, producer closed, unconfirmed records nacked, none acked; reported-error records may still land: duplicates, no loss | `TestFranzProducer_Mirror_EnqueueBoundedByProduceTimeout`, the bounded-wait tests | kfake |
+| Destination leader failover mid-batch | Same as an error after enqueue: the batch is nacked and redelivered, per-partition order may be voided (`kafka_destination_post_enqueue_errors_total`). **Not tested against a real multi-broker cluster** | none | gap |
+| Source topic dropped and created again under a committed group offset | **Not detected.** The source reads on from the committed offset or, if it is out of range, from the consumer's reset position, so records can be skipped without an error | none | **open gap**, see below |
+| Source consumer-group offsets reset by an operator | **Not detected**: records are re-read (duplicates) or skipped, as the operator chose | none | **open gap**, see below |
+
+Open gaps, for a decision. Two source-side cases are not detected and not tested: a source topic recreated under a
+committed offset, and a consumer group reset by an operator. The source consumes with a consumer group and, when its
+committed offset is missing or out of range, resets to the end of the partition (`readFromBeginning: false`, the
+default) or to the start (`true`). With `true` I expect records to be re-read (duplicates, not loss) and with `false`
+records produced before the source restarts to be skipped, which is what "start at the end" means, but I did not run
+either case against a broker, so both are unverified. Failing closed on an out-of-range committed offset, instead of
+resetting, is a change to the source's start and recovery behaviour, so it needs its own design document; it is not in
+this change. It is not resolved here and the October rules do not let it be documented away: it is reported on the
+PR as open.

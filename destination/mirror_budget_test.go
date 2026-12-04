@@ -426,3 +426,246 @@ func TestWaitForClientPartition(t *testing.T) {
 		is.True(time.Since(start) < 2*time.Second)
 	})
 }
+
+// A destination topic dropped and created again while the pipeline runs is
+// empty, but the mirror continues from the source's committed offset. The topic
+// ID tells the two apart: the next count read fails closed with
+// KAFKA_DESTINATION_TOPIC_RECREATED, and keeps failing (the new ID is never
+// adopted) until the pipeline is restarted. The metadata read is faked because
+// kfake derives a topic's ID from its name; the real-broker case is in
+// mirror_external_state_integration_test.go.
+func TestMirror_DestinationTopicRecreatedIsRefused(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	id := kadm.TopicID{1}
+	meta := func(_ context.Context, topic string) (kadm.Metadata, error) {
+		return kadm.Metadata{Topics: kadm.TopicDetails{topic: {
+			Topic: topic, ID: id, Partitions: kadm.PartitionDetails{0: {}, 1: {}, 2: {}},
+		}}}, nil
+	}
+	now := time.Now()
+	p := &FranzProducer{now: func() time.Time { return now }, refreshInterval: time.Minute,
+		partitions: map[string]int32{}, readMetadata: meta}
+
+	got, err := p.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err)
+	is.Equal(got, int32(3))
+
+	// Dropped and created again: a new ID. Inside the interval the cached count
+	// is still used; after it the change is noticed.
+	id = kadm.TopicID{2}
+	got, err = p.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err)
+	is.Equal(got, int32(3))
+
+	now = now.Add(2 * time.Minute)
+	for i := 0; i < 3; i++ { // and it keeps failing: the new ID is not adopted
+		_, err = p.destinationPartitionCount(ctx, "dst")
+		is.True(errors.Is(err, ErrCodeDestinationTopicRecreated))
+	}
+
+	// A broker that reports no topic IDs (all zeros) is not covered, and does not fail.
+	id = kadm.TopicID{}
+	p2 := &FranzProducer{now: time.Now, refreshInterval: time.Minute, partitions: map[string]int32{}, readMetadata: meta,
+		allowUnverifiableRecreation: true}
+	_, err = p2.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err)
+	id = kadm.TopicID{9}
+	p2.partitionsMu.Lock()
+	delete(p2.partitions, "dst")
+	p2.partitionsMu.Unlock()
+	_, err = p2.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err) // zero first ID: nothing to compare with
+}
+
+// The cached destination partition count expires after one refresh interval, so
+// a topic shrunk by being recreated (or grown) is seen without a restart.
+func TestMirror_PartitionCountCacheExpires(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(4, lingerTestTopic))
+	is.NoErr(err)
+	t.Cleanup(c.Close)
+	cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...))
+	is.NoErr(err)
+	t.Cleanup(cl.Close)
+	now := time.Now()
+	p := &FranzProducer{client: cl, now: func() time.Time { return now }, refreshInterval: time.Minute,
+		partitions: map[string]int32{}}
+
+	got, err := p.destinationPartitionCount(ctx, lingerTestTopic)
+	is.NoErr(err)
+	is.Equal(got, int32(4))
+
+	_, err = kadm.NewClient(cl).UpdatePartitions(ctx, 6, lingerTestTopic)
+	is.NoErr(err)
+
+	now = now.Add(30 * time.Second)
+	got, _ = p.destinationPartitionCount(ctx, lingerTestTopic)
+	is.Equal(got, int32(4)) // still the cached count inside the interval
+
+	now = now.Add(31 * time.Second)
+	got, err = p.destinationPartitionCount(ctx, lingerTestTopic)
+	is.NoErr(err)
+	is.Equal(got, int32(6)) // expired, read again
+
+	// A post-enqueue UnknownTopicOrPartition drops the cached count at once.
+	p.recordPostEnqueueError(ctx, &kgo.Record{Topic: lingerTestTopic}, kerr.UnknownTopicOrPartition)
+	p.partitionsMu.Lock()
+	_, cached := p.partitions[lingerTestTopic]
+	p.partitionsMu.Unlock()
+	is.True(!cached)
+}
+
+// On a broker that reports no topic IDs (Redpanda v25.1.5) a recreated topic is
+// noticed by its end offsets: it ends below what this producer already wrote,
+// which an append-only topic cannot. Fails closed and keeps failing.
+func TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	meta := func(_ context.Context, topic string) (kadm.Metadata, error) {
+		return kadm.Metadata{Topics: kadm.TopicDetails{topic: { // no ID: all zeros
+			Topic: topic, Partitions: kadm.PartitionDetails{0: {}, 1: {}},
+		}}}, nil
+	}
+	ends := map[int32]int64{0: 10, 1: 4}
+	listEnds := func(_ context.Context, topic string) (kadm.ListedOffsets, error) {
+		lo := kadm.ListedOffsets{topic: map[int32]kadm.ListedOffset{}}
+		for part, off := range ends {
+			lo[topic][part] = kadm.ListedOffset{Topic: topic, Partition: part, Offset: off}
+		}
+		return lo, nil
+	}
+	now := time.Now()
+	p := &FranzProducer{now: func() time.Time { return now }, refreshInterval: time.Minute,
+		partitions: map[string]int32{}, readMetadata: meta, listEndOffsets: listEnds,
+		allowUnverifiableRecreation: true} // no topic ID: only the opt-in lets it run
+
+	// Nothing written yet: nothing to compare.
+	_, err := p.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err)
+
+	// Confirmed writes: partition 0 up to offset 9, partition 1 up to offset 3.
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 9})
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 1, Offset: 3})
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 1, Offset: -1}) // an unset offset is ignored
+
+	// Appended to normally: the ends moved up. No error.
+	ends = map[int32]int64{0: 12, 1: 7}
+	now = now.Add(2 * time.Minute)
+	_, err = p.destinationPartitionCount(ctx, "dst")
+	is.NoErr(err)
+
+	// The topic was dropped and created again and has two records on partition 0.
+	ends = map[int32]int64{0: 2, 1: 0}
+	now = now.Add(2 * time.Minute)
+	for i := 0; i < 3; i++ {
+		_, err = p.destinationPartitionCount(ctx, "dst")
+		is.True(errors.Is(err, ErrCodeDestinationTopicRecreated))
+		is.True(strings.Contains(err.Error(), "partition 0"))
+	}
+
+	// An unreadable end offset also fails closed.
+	listEnds = func(context.Context, string) (kadm.ListedOffsets, error) { return nil, errors.New("down") }
+	p.listEndOffsets = listEnds
+	_, err = p.destinationPartitionCount(ctx, "dst")
+	is.True(err != nil)
+}
+
+// Invariant 3: a confirmed offset at or below one this producer already saw
+// confirmed on the same partition cannot happen in an append-only log. It means
+// the topic was dropped and created again (and refilled, possibly by this very
+// pipeline, so the end offsets look fine). The record that showed it is durable
+// and stays acked; every write after it is refused, on every broker.
+func TestMirror_ConfirmedOffsetRegressionIsRefused(t *testing.T) {
+	is := is.New(t)
+	p := &FranzProducer{mirror: true}
+
+	// Monotonic offsets, per partition, are normal; partitions are independent.
+	for _, r := range []*kgo.Record{
+		{Topic: "dst", Partition: 0, Offset: 0},
+		{Topic: "dst", Partition: 0, Offset: 1},
+		{Topic: "dst", Partition: 0, Offset: 2},
+		{Topic: "dst", Partition: 1, Offset: 0},
+		{Topic: "other", Partition: 0, Offset: 0},
+		{Topic: "dst", Partition: 1, Offset: -1}, // unset: ignored
+	} {
+		p.noteWritten(r)
+	}
+	is.NoErr(p.regressedError())
+
+	// The topic restarted at offset 0 on partition 0.
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 0})
+	err := p.regressedError()
+	is.True(errors.Is(err, ErrCodeDestinationTopicRecreated))
+	is.True(strings.Contains(err.Error(), "partition 0"))
+
+	// Sticky, and the first report is kept.
+	p.noteWritten(&kgo.Record{Topic: "dst", Partition: 0, Offset: 3})
+	is.Equal(p.regressedError(), err)
+
+	// The next write is refused before anything is prepared or produced: no
+	// client is needed, and nothing is acked.
+	n, werr := p.Produce(context.Background(), []opencdc.Record{{}})
+	is.True(errors.Is(werr, ErrCodeDestinationTopicRecreated))
+	is.Equal(n, 0)
+}
+
+// Invariant 3, decided on capability and never on broker identity: a broker
+// that reports no topic ID for the destination topic cannot show that the topic
+// is the one the pipeline started on, so mirror mode refuses at Open with
+// KAFKA_MIRROR_RECREATION_UNVERIFIABLE unless allowUnverifiableRecreation names
+// the accepted limit. A broker that reports an ID is unaffected by the option.
+func TestMirror_NoTopicIDRefusedUnlessAccepted(t *testing.T) {
+	ctx := context.Background()
+	noID, withID := topicMetadata(kadm.TopicID{}), topicMetadata(kadm.TopicID{7})
+
+	t.Run("no topic ID, no opt-in: refused at Open", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.readMetadata = noID
+		err := p.openMirrorChecks(ctx)
+		is.True(errors.Is(err, ErrCodeMirrorRecreationUnverifiable))
+		is.True(strings.Contains(err.Error(), `"dst"`))                       // names the topic
+		is.True(strings.Contains(err.Error(), "allowUnverifiableRecreation")) // names the way out
+		is.True(strings.Contains(err.Error(), "refilled"))                    // and the reason
+	})
+	t.Run("no topic ID, no opt-in: refused for a templated topic at its first read", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.getTopic = func(opencdc.Record) (string, error) { return "x", nil }
+		p.readMetadata = noID
+		p.partitions = map[string]int32{}
+		is.NoErr(p.openMirrorChecks(ctx)) // nothing to read yet
+		_, err := p.destinationPartitionCount(ctx, "x")
+		is.True(errors.Is(err, ErrCodeMirrorRecreationUnverifiable))
+	})
+	t.Run("no topic ID, opt-in: runs", func(t *testing.T) {
+		is := is.New(t)
+		p := topicConfigProducer(described(nil))
+		p.readMetadata = noID
+		p.allowUnverifiableRecreation = true
+		p.partitions = map[string]int32{}
+		is.NoErr(p.openMirrorChecks(ctx))
+		n, err := p.destinationPartitionCount(ctx, "dst")
+		is.NoErr(err)
+		is.Equal(n, int32(1))
+	})
+	t.Run("topic ID: unaffected, with or without the opt-in", func(t *testing.T) {
+		is := is.New(t)
+		for _, optIn := range []bool{false, true} {
+			p := topicConfigProducer(described(nil))
+			p.readMetadata = withID
+			p.allowUnverifiableRecreation = optIn
+			p.partitions = map[string]int32{}
+			is.NoErr(p.openMirrorChecks(ctx))
+			_, err := p.destinationPartitionCount(ctx, "dst")
+			is.NoErr(err)
+		}
+	})
+	t.Run("the option needs mirror", func(t *testing.T) {
+		is := is.New(t)
+		cfg := Config{AllowUnverifiableRecreation: true}
+		is.True(errors.Is(errors.Join(cfg.validateMirror()...), ErrCodeAllowUnverifiableNeedsMirror))
+	})
+}

@@ -248,6 +248,17 @@ source. Rules and caveats:
   turns every one of these checks off and logs a WARN at start and at each
   refresh: setting it asserts that retention, timestamp type and bounds are
   compatible with the records being mirrored.
+- Mirror mode must be able to notice a destination topic that was dropped
+  and created again while the pipeline runs (the records mirrored before
+  would be gone, with no error). That needs a topic ID from the broker
+  (Metadata v10 or later). If the broker reports none for the destination
+  topic, `Open` fails with `KAFKA_MIRROR_RECREATION_UNVERIFIABLE`; this is
+  decided from what the broker reports, not from which broker it is.
+  `allowUnverifiableRecreation` runs mirror mode anyway: a recreate that
+  only this pipeline refills is still detected
+  (`KAFKA_DESTINATION_TOPIC_RECREATED`), but one refilled by another
+  producer is not. It logs a WARN at start. See
+  `docs/operations/kafka-mirror.md`.
 - A cached topic configuration is used only while it is younger than
   `topicConfigRefreshInterval`. Past that it is read again, and if that
   fails, for any reason, records fail with `KAFKA_TOPIC_CONFIG_UNREADABLE`
@@ -509,6 +520,21 @@ pipelines:
           # Type: bool
           # Required: no
           allowUncheckedTopicConfig: "false"
+          # AllowUnverifiableRecreation, valid only with mirror, lets mirror
+          # mode run on a destination topic for which the broker reports no
+          # topic ID (a broker without Metadata v10, for example Redpanda
+          # v25.1.5). Without it, Open refuses with
+          # KAFKA_MIRROR_RECREATION_UNVERIFIABLE, because a topic dropped and
+          # created again while the pipeline runs, then refilled by another
+          # producer, cannot be told apart from the original, and the records
+          # mirrored before are lost with no error. With it, a recreate that
+          # only this pipeline refills is still detected (best effort, from the
+          # offsets it saw confirmed), and a warning is logged at start. Setting
+          # it asserts that nothing else drops, recreates and writes to the
+          # destination topic while the pipeline runs.
+          # Type: bool
+          # Required: no
+          allowUnverifiableRecreation: "false"
           # BatchBytes limits the maximum size of a request in bytes before
           # being sent to a partition. This mirrors Kafka's max.message.bytes.
           # Type: int
