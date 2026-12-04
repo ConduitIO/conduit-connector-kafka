@@ -407,3 +407,70 @@ func TestPrepareMirrorRecord_ChecksTopicConfig(t *testing.T) {
 	_, err := p.prepareMirrorRecord(context.Background(), rec)
 	is.True(errors.Is(err, ErrCodeTimestampOlderThanRetention))
 }
+
+// TestParseTopicConfig_MissingOrBadKeysAreUnreadable: a broker that answers
+// successfully but without a setting the checks need, or with one that is not a
+// number, is never read as "no constraint". Each is KAFKA_TOPIC_CONFIG_UNREADABLE
+// and names allowUncheckedTopicConfig as the way out.
+func TestParseTopicConfig_MissingOrBadKeysAreUnreadable(t *testing.T) {
+	base := func() map[string]string {
+		return map[string]string{
+			cfgCleanupPolicy: "delete",
+			cfgTimestampType: "CreateTime",
+			cfgRetentionMs:   "-1",
+		}
+	}
+	toConfigs := func(kv map[string]string) []kadm.Config {
+		var out []kadm.Config
+		for k, v := range kv {
+			out = append(out, kadm.Config{Key: k, Value: &v})
+		}
+		return out
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"missing cleanup.policy", func(m map[string]string) { delete(m, cfgCleanupPolicy) }},
+		{"missing message.timestamp.type", func(m map[string]string) { delete(m, cfgTimestampType) }},
+		{"missing retention.ms on a delete topic", func(m map[string]string) { delete(m, cfgRetentionMs) }},
+		{"missing retention.ms on delete,compact", func(m map[string]string) {
+			m[cfgCleanupPolicy] = "delete,compact"
+			delete(m, cfgRetentionMs)
+		}},
+		{"non-numeric retention.ms", func(m map[string]string) { m[cfgRetentionMs] = "a week" }},
+		{"non-numeric before.max.ms", func(m map[string]string) { m[cfgBeforeMaxMs] = "soon" }},
+		{"non-numeric after.max.ms", func(m map[string]string) { m[cfgAfterMaxMs] = "soon" }},
+		{"non-numeric difference.max.ms", func(m map[string]string) { m[cfgDifferenceMaxMs] = "soon" }},
+		{"a key present with a nil value", func(m map[string]string) { delete(m, cfgTimestampType) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			is := is.New(t)
+			kv := base()
+			tc.mutate(kv)
+			cfgs := toConfigs(kv)
+			if tc.name == "a key present with a nil value" {
+				cfgs = append(cfgs, kadm.Config{Key: cfgTimestampType, Value: nil})
+			}
+			_, err := parseTopicConfig("dst", cfgs)
+			is.True(errors.Is(err, ErrCodeTopicConfigUnreadable))
+			is.True(strings.Contains(err.Error(), "allowUncheckedTopicConfig"))
+			is.True(strings.Contains(err.Error(), `"dst"`))
+		})
+	}
+
+	t.Run("a compact-only topic needs no retention.ms", func(t *testing.T) {
+		is := is.New(t)
+		kv := base()
+		kv[cfgCleanupPolicy] = "compact"
+		delete(kv, cfgRetentionMs)
+		_, err := parseTopicConfig("dst", toConfigs(kv))
+		is.NoErr(err)
+	})
+	t.Run("absent timestamp bounds are not an error (Redpanda omits them)", func(t *testing.T) {
+		is := is.New(t)
+		_, err := parseTopicConfig("dst", toConfigs(base()))
+		is.NoErr(err)
+	})
+}

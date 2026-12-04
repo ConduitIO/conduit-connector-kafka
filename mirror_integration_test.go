@@ -47,8 +47,12 @@ func TestMirror_Integration_PreservesRecord(t *testing.T) {
 	servers := test.ServerList()
 
 	// Records with explicit partitions, binary headers, repeated keys, and a
-	// fixed timestamp.
-	fixed := time.UnixMilli(1760000000000)
+	// explicit timestamp. It is relative to now, one hour back, so it sits
+	// inside the destination topic's retention (Redpanda's default is 7 days):
+	// mirror mode refuses a record older than retention.ms, and a fixed date
+	// goes stale and starts tripping that check. Millisecond precision, as
+	// Kafka stores it.
+	fixed := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
 	records := []*kgo.Record{
 		{
 			Topic:     srcTopic,
