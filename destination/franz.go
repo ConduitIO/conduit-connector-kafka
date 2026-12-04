@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,27 +163,27 @@ func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (
 		return 1, nil
 	}
 
+	// Prepare (encode) the whole batch first. Encoding a record is pure CPU
+	// (the JSON marshal of the record dominates) and was the serial part of
+	// this loop; prepareBatch spreads it over several goroutines for a large
+	// batch. Producing below stays in record order on this goroutine, so the
+	// per-partition order the client assigns is unchanged.
+	prepared, prepareErrIndex, prepareErr := p.prepareBatch(ctx, records)
+	if prepareErr != nil {
+		prepareErr = fmt.Errorf("failed to prepare record: %w", prepareErr)
+	}
+
 	var (
 		wg csync.WaitGroup
 		// results[i] is the delivery outcome of records[i]. Each promise
 		// writes only its own slot, so there is no shared append, and the
 		// slice stays in record order regardless of the order in which the
 		// broker completes the promises.
-		results         = make([]error, len(records))
-		produced        int // number of records handed to the client
-		rec             *kgo.Record
-		prepareErr      error
-		prepareErrIndex = -1
+		results  = make([]error, len(prepared))
+		produced int // number of records handed to the client
 	)
 
-	for i, r := range records {
-		rec, prepareErr = p.prepareRecord(ctx, r)
-		if prepareErr != nil {
-			prepareErrIndex = i
-			prepareErr = fmt.Errorf("failed to prepare record: %w", prepareErr)
-			break
-		}
-
+	for i, rec := range prepared {
 		wg.Add(1)
 		produced++
 		p.client.Produce(
@@ -221,6 +222,75 @@ func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (
 	}
 
 	return produced, nil
+}
+
+// parallelPrepareMin is the smallest batch prepareBatch spreads over several
+// goroutines. Below it the goroutine hand-off costs more than it saves.
+const parallelPrepareMin = 64
+
+// maxPrepareWorkers caps the goroutines one batch uses, so a Write cannot take
+// the whole machine from the rest of the pipeline.
+const maxPrepareWorkers = 4
+
+// prepareBatch prepares records[i] into out[i]. It returns the prepared prefix
+// and, when a record failed to prepare, that record's index and error: the
+// prefix then ends right before the FIRST failing index, exactly what the
+// sequential loop it replaces returned. A later record may have been prepared
+// before the failure was found; it is dropped, never produced.
+//
+// Invariant 1 is untouched: nothing is handed to the client here, and the
+// caller still produces the prefix in record order and reports the first
+// failed delivery as the number of durable records.
+func (p *FranzProducer) prepareBatch(ctx context.Context, records []opencdc.Record) ([]*kgo.Record, int, error) {
+	out := make([]*kgo.Record, len(records))
+
+	workers := min(maxPrepareWorkers, runtime.GOMAXPROCS(0))
+	if len(records) < parallelPrepareMin || workers < 2 {
+		for i, r := range records {
+			rec, err := p.prepareRecord(ctx, r)
+			if err != nil {
+				return out[:i], i, err
+			}
+			out[i] = rec
+		}
+		return out, -1, nil
+	}
+
+	var (
+		wg     sync.WaitGroup
+		errIdx = make([]int, workers) // first failing index per worker, -1 if none
+		errs   = make([]error, workers)
+		chunk  = (len(records) + workers - 1) / workers
+	)
+	for w := 0; w < workers; w++ {
+		errIdx[w] = -1
+		lo, hi := w*chunk, min((w+1)*chunk, len(records))
+		if lo >= hi {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := lo; i < hi; i++ {
+				rec, err := p.prepareRecord(ctx, records[i])
+				if err != nil {
+					errIdx[w], errs[w] = i, err
+					return
+				}
+				out[i] = rec
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Chunks are contiguous and ascending, so the first worker that failed
+	// holds the lowest failing index.
+	for w := 0; w < workers; w++ {
+		if errIdx[w] >= 0 {
+			return out[:errIdx[w]], errIdx[w], errs[w]
+		}
+	}
+	return out, -1, nil
 }
 
 // produceMirror writes records in mirror mode: it preserves each record's
