@@ -10,6 +10,7 @@
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
+// limitations under the License.
 
 package destination
 
@@ -114,7 +115,7 @@ func TestParsePlanErrorDoesNotEchoRecordBytes(t *testing.T) {
 func TestIsUnencodedDebezium(t *testing.T) {
 	t.Parallel()
 	is := is.New(t)
-	for _, k := range []string{"debezium.topic", "debezium.op", "debezium.descriptor"} {
+	for _, k := range []string{metaDebeziumTopic, metaDebeziumOp, metaDebeziumDescriptor} {
 		is.True(isUnencodedDebezium(opencdc.Record{Metadata: opencdc.Metadata{k: "x"}}))
 		// with the plan marker it is a plan, not an unencoded record
 		is.True(!isUnencodedDebezium(opencdc.Record{Metadata: opencdc.Metadata{k: "x", MetaMessagesVersion: "1"}}))
@@ -132,7 +133,7 @@ func TestIsUnencodedDebezium(t *testing.T) {
 func TestMessageWireBound(t *testing.T) {
 	t.Parallel()
 	varint := func(n int) int { // zigzag varint length of an int32
-		u := uint32(n<<1) ^ uint32(n>>31) //nolint:gosec // zigzag
+		u := uint32(n<<1) ^ uint32(n>>31)
 		l := 1
 		for u >= 0x80 {
 			u >>= 7

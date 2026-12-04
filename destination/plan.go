@@ -49,6 +49,13 @@ const (
 	CapabilityMessagesVersionParam = "conduit.capability.messages.version"
 )
 
+// Metadata keys the Postgres source's Debezium mode always sets.
+const (
+	metaDebeziumTopic      = "debezium.topic"
+	metaDebeziumOp         = "debezium.op"
+	metaDebeziumDescriptor = "debezium.descriptor"
+)
+
 // maxPlanMessages bounds the messages one plan may hold. Debezium emits at most
 // three for a WAL change; a larger frame is malformed or hostile, and each
 // message is held in memory until the plan is confirmed.
@@ -85,7 +92,7 @@ func isUnencodedDebezium(r opencdc.Record) bool {
 	if isPlan(r) {
 		return false
 	}
-	for _, k := range [...]string{"debezium.topic", "debezium.op", "debezium.descriptor"} {
+	for _, k := range [...]string{metaDebeziumTopic, metaDebeziumOp, metaDebeziumDescriptor} {
 		if _, ok := r.Metadata[k]; ok {
 			return true
 		}

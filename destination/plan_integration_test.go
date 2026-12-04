@@ -10,6 +10,7 @@
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
+// limitations under the License.
 
 package destination
 
@@ -251,7 +252,7 @@ func TestProducePlans_UnencodedDebeziumRecordIsRefused(t *testing.T) {
 	typed := opencdc.Record{
 		Key:      opencdc.StructuredData{"id": 1},
 		Payload:  opencdc.Change{After: opencdc.StructuredData{"id": 1}},
-		Metadata: opencdc.Metadata{"debezium.topic": "dbz.public.t", "debezium.op": "c"},
+		Metadata: opencdc.Metadata{metaDebeziumTopic: "dbz.public.t", metaDebeziumOp: "c"},
 	}
 	n, err := p.Produce(t.Context(), []opencdc.Record{ok, typed, ok})
 	is.True(err != nil)
