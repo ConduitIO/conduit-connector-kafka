@@ -20,6 +20,9 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-kafka/source"
 	sdk "github.com/conduitio/conduit-connector-sdk"
@@ -46,6 +49,19 @@ const (
 	// emitMirrorMetadata is on, reported as a structured log field.
 	MetricMirrorLegacyHeaderOmitted = "kafka_source_legacy_header_omitted_total"
 )
+
+// metricLabelTopic is the topic label of the source metrics.
+const metricLabelTopic = "topic"
+
+// metricLegacyHeaderOmitted is the Prometheus form of
+// MetricMirrorLegacyHeaderOmitted. It is registered on
+// prometheus.DefaultRegisterer, which the built-in connector shares with
+// `conduit run`'s /metrics endpoint; see destination/metrics.go for the other
+// cases.
+var metricLegacyHeaderOmitted = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: MetricMirrorLegacyHeaderOmitted,
+	Help: "kafka.header.<k> entries omitted because the header key or value is not valid UTF-8 (emitMirrorMetadata on); the raw bytes stay in kafka.headers.",
+}, []string{metricLabelTopic})
 
 // maxWarnedHeaderKeys bounds the keys warned about individually, so a topic
 // whose binary header keys differ in every record can neither flood the log nor
@@ -169,6 +185,7 @@ type mirrorHeaderOmittedTracker struct {
 }
 
 func (t *mirrorHeaderOmittedTracker) record(ctx context.Context, rec *source.Record, key string, keyOK bool) {
+	metricLegacyHeaderOmitted.WithLabelValues(rec.Topic).Inc()
 	t.mu.Lock()
 	t.total++
 	total := t.total

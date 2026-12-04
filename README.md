@@ -266,6 +266,22 @@ source. Rules and caveats:
   the pipeline started is written once the client learns of the partition
   (up to 10s), instead of failing.
 
+## Mirror metrics and runbook
+
+The built-in connector registers these on the Prometheus default registry
+(the registry `conduit run` serves on `/metrics`): `kafka_destination_mirror_records_total{topic}`,
+`kafka_destination_record_failures_total{code}`,
+`kafka_destination_post_enqueue_errors_total{topic,partition}` (alert on any
+increase: that partition may now be out of order),
+`kafka_destination_topic_config_refresh_failures_total{topic,class}`,
+`kafka_destination_unchecked_topic_config{topic}`,
+`kafka_destination_lossy_header_fallback_total{topic}`,
+`kafka_destination_produce_timeouts_total{topic}` and
+`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+an embedded Conduit does not expose them; the same names are log fields
+there. Every error code, its cause and its fix are in
+`docs/operations/kafka-mirror.md` in the connector repository.
+
 ## Redpanda
 
 The kafka connector is the Redpanda profile: the retired labs `redpanda`

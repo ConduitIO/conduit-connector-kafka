@@ -452,6 +452,11 @@ func (p *FranzProducer) topicConfigFor(ctx context.Context, topic string) (topic
 	// guard: mirror-stale-config-refused tests=^TestTopicConfig_NoStaleConfigServed$
 	if err != nil {
 		if ok {
+			class := "fatal"
+			if re := new(readError); errors.As(err, &re) && re.transient {
+				class = "transient"
+			}
+			metricRefreshFailures.WithLabelValues(topic, class).Inc()
 			sdk.Logger(ctx).Warn().Err(err).Str("topic", topic).
 				Int(MetricRefreshFailures, 1).
 				Msg("refreshing the destination topic configuration failed; the cached configuration is older than " +
@@ -494,6 +499,7 @@ func (p *FranzProducer) noteUncheckedTopicConfig(ctx context.Context, topic stri
 	if !warn {
 		return
 	}
+	metricUncheckedTopicConfig.WithLabelValues(topic).Set(1)
 	sdk.Logger(ctx).Warn().
 		Str("topic", topic).
 		Int(MetricUncheckedTopicConfig, 1).

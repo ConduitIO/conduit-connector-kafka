@@ -1,0 +1,90 @@
+# Kafka mirror: error codes and what to do
+
+One entry per code of `mirror` mode (`mirror: "true"` on the destination, `emitMirrorMetadata: "true"` on the
+source). Every code is a refusal: the record or the pipeline did not proceed, and nothing was acknowledged
+upstream for it. The codes appear in the pipeline status, the connector log and the
+`kafka_destination_record_failures_total{code}` metric.
+
+Metrics are registered on the Prometheus default registry. For the built-in `kafka` connector that is the
+registry `conduit run` serves on `/metrics`. A standalone connector or an embedded Conduit does not expose them;
+the same names are log fields there.
+
+## Refused at start
+
+### `KAFKA_MIRROR_RECOVERY_UNBOUNDED`
+
+- **Symptom.** The destination fails to open. The message names
+  `pipelines.error-recovery.max-same-record-retries`.
+- **Diagnosis.** Under the default error policy a produce error does not stop a pipeline: it recovers, re-reads
+  the same batch and produces it again, and with the engine default (-1) that repeats without end, adding
+  duplicates after the rejected record on every pass. Conduit tells the connector the effective value; a Conduit
+  that does not (an older one) counts as unbounded.
+- **Remediation.** Set `pipelines.error-recovery.max-same-record-retries` to 1 or more (10 is a reasonable start) in
+  Conduit's own configuration and use a Conduit version that passes it to connectors. Do not put
+  `conduit.pipeline.maxSameRecordRetries` in the pipeline: it is refused (`connector.reserved_setting`).
+
+### `KAFKA_TOPIC_CONFIG_UNREADABLE`
+
+- **Symptom.** The destination fails to open, or records fail, with this code. The message names the topic and what
+  could not be read.
+- **Diagnosis.** The connector reads the destination topic's configuration (DescribeConfigs) to protect the
+  mirrored records: a retention shorter than a record's age makes the broker delete the record right after
+  acknowledging it. It cannot verify that without the configuration. Causes: no `DESCRIBE_CONFIGS` ACL on the
+  topic; a broker that does not return `cleanup.policy`, `message.timestamp.type`, `max.message.bytes` (or
+  `retention.ms` on a `delete` topic); a broker that is unreachable for longer than `topicConfigRefreshInterval`
+  (a cached configuration is never used past one interval). The metric
+  `kafka_destination_topic_config_refresh_failures_total{class}` says whether it is transient or fatal.
+- **Remediation.** Grant `DESCRIBE_CONFIGS` on the topic; restore the broker. If the broker cannot describe
+  topic configuration, `allowUncheckedTopicConfig: "true"` turns every topic check off. It is an assertion that
+  retention, timestamp type and bounds fit the records you mirror, and it is logged at WARN at start and at every
+  refresh and shown by `kafka_destination_unchecked_topic_config`.
+
+### `KAFKA_DESTINATION_TOPIC_MISSING`
+
+- **Symptom.** `Open` (static topic) or the first record for a templated topic fails.
+- **Diagnosis.** Mirror mode does not auto-create topics: a broker-default topic usually has the wrong partition
+  count.
+- **Remediation.** Create the topic with at least as many partitions as the source.
+
+### Config validation: `KAFKA_MIRROR_ACKS`, `KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP`, `KAFKA_MIRROR_FORMAT_SET`, `KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE`, `KAFKA_TOPIC_CONFIG_REFRESH_INTERVAL_OUT_OF_RANGE`, `KAFKA_ALLOW_UNCHECKED_TOPIC_CONFIG_NEEDS_MIRROR`
+
+- **Remediation.** The message names the option: `mirror` needs `acks: all`, no `deliveryTimeout`, no
+  `sdk.record.format`; `produceTimeout` is between 30s and 1h; `topicConfigRefreshInterval` is at least 10s;
+  `allowUncheckedTopicConfig` needs `mirror`.
+
+## Refused per record
+
+All of these nack the whole batch (nothing before the failing record has been written either: records are prepared
+before any is enqueued). The engine recovers and retries; a code that does not heal ends in
+`pipeline.record_recovery_exhausted` after K+1 recoveries.
+
+| Code | Cause | Remediation |
+| --- | --- | --- |
+| `KAFKA_PARTITION_INVALID` | `kafka.partition` missing or not a number | Set `emitMirrorMetadata` on the source |
+| `KAFKA_PARTITION_COUNT_MISMATCH` | Destination has fewer partitions than the source | Create or grow the destination topic |
+| `KAFKA_PARTITION_OUT_OF_RANGE` | The record's partition does not exist at the destination, or exists but the client did not learn of it within 10s | Grow the topic; retry (the record is not lost) |
+| `KAFKA_HEADERS_INVALID`, `KAFKA_HEADERS_MISSING` | `kafka.headers` malformed or absent | Set `emitMirrorMetadata` on the source; do not edit `kafka.headers` in a processor except by rewriting it fully |
+| `KAFKA_TIMESTAMP_INVALID` | `kafka.timestamp` missing or unparsable | Set `emitMirrorMetadata` on the source |
+| `KAFKA_TIMESTAMP_TYPE_LOG_APPEND` | The destination topic has `message.timestamp.type=LogAppendTime`, so the broker would overwrite the timestamp | Use a `CreateTime` topic, or turn `mirror` off |
+| `KAFKA_TIMESTAMP_OUT_OF_RANGE` | The record is outside the topic's `message.timestamp.before.max.ms`, `after.max.ms` or `difference.max.ms` | Widen the bounds, or turn `mirror` off |
+| `KAFKA_TIMESTAMP_OLDER_THAN_RETENTION` | `cleanup.policy` contains `delete` and the record is older than `retention.ms`: the broker would acknowledge it and delete it | Raise `retention.ms` on the destination topic (-1 keeps records), or turn `mirror` off |
+| `KAFKA_RECORD_TOO_LARGE` | Estimated record size with headers exceeds the lower of the topic's `max.message.bytes` and `batchBytes` | Raise the topic limit; if the data compresses well set `maxMessageBytesOverride` |
+| `KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX` | `batchBytes` is above the topic limit | Set `batchBytes` at or below it |
+| `KAFKA_MIRROR_PAYLOAD_NOT_RAW` | A processor or the schema middleware made the key or value structured | Do not parse the mirrored payload; set `sdk.schema.extract.*.enabled` to `false` on both ends |
+| `KAFKA_MIRROR_VALUE_CONFLICT`, `KAFKA_MIRROR_KEY_CONFLICT`, `KAFKA_MIRROR_VALUE_NULLNESS_UNKNOWN`, `KAFKA_MIRROR_KEY_NULLNESS_UNKNOWN` | The null markers and the bytes disagree, or a marker is absent on an empty value or key | Set `emitMirrorMetadata` on the source; do not rewrite `kafka.value.null` or `kafka.key.null` |
+| `KAFKA_PRODUCE_TIMEOUT` | The whole `Write` (prepare, enqueue, confirmation) did not finish within `produceTimeout` | Check the broker; the producer is closed and the batch is retried. Records reported as errors may still land: duplicates, no loss |
+
+## `kafka_destination_post_enqueue_errors_total` increased
+
+- **Symptom.** The counter increased for a topic and partition, and the log has "per-partition order is no longer
+  guaranteed for this destination partition; re-seed it".
+- **Diagnosis.** The broker or the network reported an error after the records were enqueued (for example
+  `MESSAGE_TOO_LARGE`). Later records of the batch may already be in the partition and are redelivered, so the
+  partition can hold a later record before an earlier one, and duplicates. Invariant 4 (per-partition order)
+  holds only until this happens.
+- **Remediation.** Alert on any increase. To restore the order, re-seed the partition: Kafka cannot truncate the
+  tail of a partition, so stop the pipeline, delete and re-create the destination topic with the same partition
+  count (or point the pipeline at a new topic), reset the source consumer group to the earliest offset the source
+  still retains, and restart. If the source has already expired records the destination held, a full re-seed is
+  not possible: choose between keeping the out-of-order partition (consumers must tolerate it) and re-seeding what
+  is left.
