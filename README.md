@@ -74,7 +74,7 @@ connector SDK:
 - `sdk.record.format`: used to choose the format
 - `sdk.record.format.options`: used to configure the specifics of the chosen format
 
-See [this article](https://conduit.io/docs/connectors/output-formats) for more
+See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
 info on configuring the output format.
 
 ### Batching
