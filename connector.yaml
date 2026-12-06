@@ -32,6 +32,12 @@ specification:
     the deprecation period
     ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
+    With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
+    entry instead (the raw bytes stay in `kafka.headers`) and logs
+    `KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
+    base64 in `header_key_b64`, and counts the entries in
+    `kafka_source_legacy_header_omitted_total`. The record is still delivered.
+
     ### Batching
 
     The source reads in batches. It blocks for the first record, then hands over
@@ -67,7 +73,7 @@ specification:
     - `sdk.record.format`: used to choose the format
     - `sdk.record.format.options`: used to configure the specifics of the chosen format
 
-    See [this article](https://conduit.io/docs/connectors/output-formats) for more
+    See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
     info on configuring the output format.
 
     ### Batching
@@ -75,9 +81,12 @@ specification:
     Batching can also be configured using connector SDK provided options:
 
     - `sdk.batch.size`: maximum number of records in batch before it gets written to
-      the destination (defaults to 0, no batching)
+      the destination (defaults to 1000)
     - `sdk.batch.delay`: maximum delay before an incomplete batch is written to the
-      destination (defaults to 0, no limit)
+      destination (defaults to 100ms)
+
+    The defaults batch the writes. With a size of 0 every record is a separate
+    produce round trip.
 
     ### Message plans
 
@@ -343,6 +352,15 @@ specification:
     mode works on both brokers; Redpanda does not return or enforce the
     `message.timestamp.before/after.max.ms` bounds, so only the timestamp type and
     retention rules can differ from Apache Kafka.
+
+    ## SASL needs TLS
+
+    A source or destination with `saslMechanism` set and `tls.enabled` false
+    refuses to start with `KAFKA_SASL_REQUIRES_TLS` (config path `tls.enabled`):
+    the credentials, and with PLAIN the password itself, would cross the network
+    unencrypted. Set `tls.enabled` to `true`. For a trusted network, such as a
+    local development cluster, `saslAllowPlaintext: "true"` accepts the exposure;
+    the connector then starts and logs the same code at WARN.
 
     ## Host-supplied dialer
 
