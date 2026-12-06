@@ -195,7 +195,7 @@ hold.
 
 ### Acceptance suite claims
 
-The acceptance suite v2 run (revision 2.0.1) claims per-key ordering for the
+The acceptance suite v2 run (revision 2.1.0) claims per-key ordering for the
 source, a redelivery bound of 1000 records after a restart, and a
 non-idempotent destination.
 
@@ -703,7 +703,7 @@ pipelines:
           # value of the `opencdc.collection` metadata field.
           # Type: string
           # Required: no
-          topic: "{{ index .Metadata "opencdc.collection" }}"
+          topic: "{{ index .Metadata \"opencdc.collection\" }}"
           # TopicConfigRefreshInterval is how often the cached destination topic
           # configuration is read again in mirror mode. Minimum 10s. A
           # configuration change (an operator lowers retention.ms) is picked up
