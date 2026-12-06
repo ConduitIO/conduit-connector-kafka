@@ -703,7 +703,7 @@ pipelines:
           # value of the `opencdc.collection` metadata field.
           # Type: string
           # Required: no
-          topic: "{{ index .Metadata "opencdc.collection" }}"
+          topic: "{{ index .Metadata \"opencdc.collection\" }}"
           # TopicConfigRefreshInterval is how often the cached destination topic
           # configuration is read again in mirror mode. Minimum 10s. A
           # configuration change (an operator lowers retention.ms) is picked up
