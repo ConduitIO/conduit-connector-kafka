@@ -122,6 +122,13 @@ type Config struct {
 	// unbounded.
 	RecoveryBound string `json:"conduit.pipeline.maxSameRecordRetries"`
 
+	// MessagesCapability declares that this destination reads message plans
+	// (records marked kafka.messages.version, written by debezium.encode). It
+	// is a capability marker, not a setting: the engine reads its declared
+	// default to decide whether a pipeline-level debezium.encode may feed this
+	// destination, so it can only be set to that default.
+	MessagesCapability string `json:"conduit.capability.messages.version" default:"1" validate:"inclusion=1"`
+
 	// useKafkaConnectKeyFormat defines if the produced key in a kafka message
 	// should be in the kafka connect format (i.e. JSON with schema).
 	useKafkaConnectKeyFormat bool

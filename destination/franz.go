@@ -48,6 +48,11 @@ type FranzProducer struct {
 	// client's DefaultProduceTopic alone.
 	defaultTopic string
 
+	// acksAll is true when acks is "all". Message plans need it: the delete,
+	// tombstone and create of one WAL change keep their order in a partition
+	// only with acks=all and idempotent writes.
+	acksAll bool
+
 	// Mirror mode options (see the kafka mirror passthrough design in
 	// ConduitIO/conduit).
 	mirror            bool
@@ -65,8 +70,10 @@ type FranzProducer struct {
 	// reports no topic ID for (see checkRecreationVerifiable).
 	allowUnverifiableRecreation bool
 	refreshInterval             time.Duration
-	batchBytes                  int32
-	partitionWait               time.Duration
+	// batchBytes is the producer's maximum batch size, the bound a single
+	// message of a plan must fit (and, in mirror mode, a record).
+	batchBytes    int32
+	partitionWait time.Duration
 	// listEndOffsets reads the end offsets of a topic; nil means the real client.
 	listEndOffsets func(ctx context.Context, topic string) (kadm.ListedOffsets, error)
 	// readMetadata reads a topic's metadata; nil means the real client. A test
@@ -178,6 +185,7 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 		keyEncoder:                  keyEncoder,
 		getTopic:                    topicFn,
 		defaultTopic:                topic,
+		acksAll:                     cfg.RequiredAcks() == kgo.AllISRAcks(),
 		mirror:                      cfg.Mirror,
 		allowLossyHeaders:           cfg.AllowLossyHeaders,
 		produceTimeout:              cfg.ProduceTimeout,
@@ -201,6 +209,23 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 }
 
 func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (int, error) {
+	if needsPlanPath(records) {
+		// Invariant 1: mirror mode and the plan path never share a batch. The
+		// plan path has no produce timeout, no confirmed-offset tracking
+		// (noteWritten) and no poisoning, so an ordinary record written next to
+		// a plan in a mirror producer would skip all three. Refuse the whole
+		// batch before anything is prepared or produced; n=0 acks nothing.
+		// guard: plan-batch-refused-in-mirror tests=^TestProduce_MirrorRefusesPlanBatches$
+		if p.mirror {
+			code := ErrCodePlanWithMirror
+			if !anyPlan(records) {
+				code = ErrCodeDebeziumRecordUnencoded
+			}
+			return 0, fmt.Errorf("%w: mirror mode copies records verbatim and cannot write a batch that holds a message plan or a Debezium-mode record", code)
+		}
+		return p.producePlans(ctx, records)
+	}
+
 	if p.mirror {
 		return p.produceMirror(ctx, records)
 	}
@@ -931,4 +956,132 @@ func (kafkaConnectEncoder) toStructuredData(d opencdc.Data) opencdc.Data {
 		// should not be possible
 		panic(fmt.Errorf("unknown data type: %T", d))
 	}
+}
+
+// needsPlanPath reports whether any record is a message plan or a Debezium-mode
+// record that bypassed debezium.encode. Batches with neither take the original
+// paths unchanged.
+func needsPlanPath(records []opencdc.Record) bool {
+	for _, r := range records {
+		if isPlan(r) || isUnencodedDebezium(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyPlan reports whether any record is a message plan.
+func anyPlan(records []opencdc.Record) bool {
+	for _, r := range records {
+		if isPlan(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// planSlot is one Kafka message of a batch and the record it belongs to.
+type planSlot struct {
+	record int
+	rec    *kgo.Record
+}
+
+// producePlans writes a batch that holds message plans. Every message of every
+// record is produced, each with its own promise, and the returned count is the
+// index of the first record that has a message not confirmed, in record order:
+// the SDK acks exactly records[:n].
+//
+// Invariant 1: a record is acked only when every message of its plan is
+// confirmed by the broker. A plan is written all or nothing from the point of
+// view of the ack, so a crash after some messages replays the whole plan
+// (at-least-once, invariant 3).
+func (p *FranzProducer) producePlans(ctx context.Context, records []opencdc.Record) (int, error) {
+	var (
+		slots      []planSlot
+		prepareErr error
+		// stop is the index of the record that failed preparation; records
+		// before it are produced and acked, it and the rest are not.
+		stop = len(records)
+	)
+	for i, r := range records {
+		msgs, err := p.preparePlanRecord(ctx, r)
+		if err != nil {
+			stop, prepareErr = i, fmt.Errorf("failed to prepare record %d: %w", i, err)
+			break
+		}
+		for _, m := range msgs {
+			slots = append(slots, planSlot{record: i, rec: m})
+		}
+	}
+
+	results := make([]error, len(slots))
+	var wg csync.WaitGroup
+	for j, sl := range slots {
+		wg.Add(1)
+		p.client.Produce(ctx, sl.rec, func(_ *kgo.Record, err error) {
+			results[j] = err // each promise writes only its own slot
+			wg.Done()
+		})
+	}
+	// Everything is enqueued: send it now instead of after ProducerLinger.
+	p.unlinger(ctx)
+
+	if err := wg.Wait(ctx); err != nil {
+		return 0, fmt.Errorf("failed to wait for all records to be produced: %w", err)
+	}
+
+	// n is the first record, in record order, with an unconfirmed message,
+	// never a position in completion order (#308).
+	for j, err := range results {
+		if err != nil {
+			return slots[j].record, fmt.Errorf("failed to produce record %d: %w", slots[j].record, err)
+		}
+	}
+	if prepareErr != nil {
+		return stop, prepareErr
+	}
+	return len(records), nil
+}
+
+// preparePlanRecord returns the Kafka messages of one record: the messages of
+// its plan, or the one message of an ordinary record that shares the batch.
+// A Debezium-mode record that never went through debezium.encode fails here
+// (KAFKA_DEBEZIUM_RECORD_UNENCODED): typed values must not reach a topic as an
+// ordinary message.
+func (p *FranzProducer) preparePlanRecord(ctx context.Context, r opencdc.Record) ([]*kgo.Record, error) {
+	if isUnencodedDebezium(r) {
+		// guard: debezium-record-unencoded tests=TestProducePlans_UnencodedDebeziumRecordIsRefused
+		return nil, fmt.Errorf("%w: the record carries debezium.* metadata but no %s; place debezium.encode last on the path to this destination",
+			ErrCodeDebeziumRecordUnencoded, MetaMessagesVersion)
+	}
+	if !isPlan(r) {
+		rec, err := p.prepareRecord(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		return []*kgo.Record{rec}, nil
+	}
+	if p.mirror {
+		return nil, fmt.Errorf("%w: mirror mode copies records verbatim and cannot write a message plan", ErrCodePlanWithMirror)
+	}
+	if !p.acksAll {
+		// guard: plan-requires-acks-all tests=TestProducePlans_RequiresAcksAll
+		return nil, fmt.Errorf("%w: a message plan needs acks=all (and idempotent writes) so its messages keep their order in a partition; set acks to all",
+			ErrCodeAcksRequired)
+	}
+	msgs, err := parsePlan(r)
+	if err != nil {
+		return nil, err
+	}
+	for i, m := range msgs {
+		// guard: plan-message-size-checked-up-front tests=TestProducePlans_OversizedMessageProducesNothing
+		// Refuse before anything of the plan is produced: a message franz-go
+		// would refuse after its siblings were written leaves a delete without
+		// its tombstone in the topic for as long as the plan keeps failing.
+		if maxMessageWireBound(m) > int64(p.batchBytes) {
+			return nil, fmt.Errorf("%w: message %d of the plan can be up to %d bytes on the wire, above batchBytes %d; raise batchBytes",
+				ErrCodeMessageTooLarge, i, maxMessageWireBound(m), p.batchBytes)
+		}
+	}
+	return msgs, nil
 }
