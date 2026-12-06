@@ -74,6 +74,14 @@ func newLingerProducer(t *testing.T, isMirror bool, batchBytes int32) (*FranzPro
 		produceTimeout: 30 * time.Second,
 		partitions:     make(map[string]int32),
 		closed:         make(chan struct{}),
+
+		// These tests are about ordering and timeouts, not the topic
+		// configuration checks (see topicconfig_test.go).
+		allowUncheckedTopicConfig: true,
+		now:                       time.Now,
+		refreshInterval:           time.Minute,
+		topicCfgs:                 map[string]cachedTopicConfig{},
+		uncheckedWarned:           map[string]time.Time{},
 	}, addr
 }
 
@@ -367,6 +375,8 @@ func TestFranzProducer_Mirror_FlushConcurrency(t *testing.T) {
 				p := &FranzProducer{
 					client: cl, keyEncoder: bytesEncoder{}, defaultTopic: lingerTestTopic, mirror: true,
 					produceTimeout: 30 * time.Second, partitions: map[string]int32{}, closed: make(chan struct{}),
+					allowUncheckedTopicConfig: true, now: time.Now, refreshInterval: time.Minute,
+					topicCfgs: map[string]cachedTopicConfig{}, uncheckedWarned: map[string]time.Time{},
 				}
 				release := holdProduces(t, c)
 				defer release()

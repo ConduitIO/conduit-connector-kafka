@@ -68,6 +68,10 @@ func TestFranzProducer_MirrorOpts(t *testing.T) {
 		BatchBytes:     512,
 		Mirror:         true,
 		ProduceTimeout: time.Minute,
+		// No broker here: skip the topic configuration read at Open.
+		AllowUncheckedTopicConfig:   true,
+		AllowUnverifiableRecreation: true,
+		TopicConfigRefreshInterval:  time.Minute,
 	}
 	p, err := NewFranzProducer(context.Background(), cfg)
 	is.NoErr(err)

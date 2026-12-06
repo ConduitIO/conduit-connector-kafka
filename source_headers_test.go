@@ -28,6 +28,7 @@ import (
 	"github.com/conduitio/conduit-connector-kafka/source"
 	"github.com/conduitio/conduit-connector-kafka/test"
 	"github.com/matryer/is"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/mock/gomock"
@@ -243,4 +244,16 @@ func TestNonUTF8HeaderTracker_BoundsWarnedKeys(t *testing.T) {
 	is.Equal(len(warns), maxWarnedHeaderKeys+1) // per key up to the bound, plus the total
 	is.Equal(len(tr.warned), maxWarnedHeaderKeys)
 	is.Equal(warns[len(warns)-1][MetricLegacyHeaderNotUTF8], float64(n))
+}
+
+func TestMirrorHeaderOmittedTracker_CountsOnTheMetric(t *testing.T) {
+	is := is.New(t)
+	c := metricLegacyHeaderOmitted.WithLabelValues("omit-topic")
+	before := testutil.ToFloat64(c)
+
+	var tr mirrorHeaderOmittedTracker
+	rec := &source.Record{Topic: "omit-topic"}
+	tr.record(context.Background(), rec, "bin", false)
+	tr.record(context.Background(), rec, "bin", false) // counted again, warned once
+	is.Equal(testutil.ToFloat64(c)-before, 2.0)
 }

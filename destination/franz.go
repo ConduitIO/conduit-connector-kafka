@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,9 +52,6 @@ type FranzProducer struct {
 	// tombstone and create of one WAL change keep their order in a partition
 	// only with acks=all and idempotent writes.
 	acksAll bool
-	// batchBytes is the producer's maximum batch size, the bound a single
-	// message of a plan must fit.
-	batchBytes int32
 
 	// Mirror mode options (see the kafka mirror passthrough design in
 	// ConduitIO/conduit).
@@ -61,10 +59,53 @@ type FranzProducer struct {
 	allowLossyHeaders bool
 	produceTimeout    time.Duration
 
+	// Destination topic configuration checks in mirror mode (see
+	// topicconfig.go). describer reads the configuration, now is the clock the
+	// record timestamps are compared against, and topicCfgs caches the last
+	// read per topic. Guarded by topicCfgMu.
+	describer                 topicConfigReader
+	now                       func() time.Time
+	allowUncheckedTopicConfig bool
+	// allowUnverifiableRecreation lets mirror mode run on a topic the broker
+	// reports no topic ID for (see checkRecreationVerifiable).
+	allowUnverifiableRecreation bool
+	refreshInterval             time.Duration
+	// batchBytes is the producer's maximum batch size, the bound a single
+	// message of a plan must fit (and, in mirror mode, a record).
+	batchBytes    int32
+	partitionWait time.Duration
+	// listEndOffsets reads the end offsets of a topic; nil means the real client.
+	listEndOffsets func(ctx context.Context, topic string) (kadm.ListedOffsets, error)
+	// readMetadata reads a topic's metadata; nil means the real client. A test
+	// seam: kfake derives a topic's ID from its name, so a recreated topic keeps it.
+	readMetadata func(ctx context.Context, topic string) (kadm.Metadata, error)
+	// clientKnowsPartition and forceRefresh are the client probes behind
+	// waitForClientPartition; nil means the real client.
+	clientKnowsPartition    func(topic string, partition int32) bool
+	forceRefresh            func()
+	maxMessageBytesOverride int32
+	topicCfgMu              sync.Mutex
+	topicCfgs               map[string]cachedTopicConfig
+	uncheckedWarned         map[string]time.Time
+
 	// partitions caches the destination partition count per topic in mirror
 	// mode (see checkMirrorPartition). Guarded by partitionsMu.
 	partitionsMu sync.Mutex
 	partitions   map[string]int32
+	// partitionsReadAt is when partitions[topic] was read (absent: not tracked,
+	// the entry does not expire) and topicIDs is the topic ID the destination had
+	// when it was first read, to notice a topic dropped and created again.
+	partitionsReadAt map[string]time.Time
+	topicIDs         map[string]kadm.TopicID
+	// written is the highest destination offset this producer saw confirmed per
+	// topic and partition, to notice a topic dropped and created again on a
+	// broker that reports no topic IDs (see refreshPartitionCount).
+	written map[string]map[int32]int64
+	// regressed is set once a confirmed offset was not above one this producer
+	// already saw confirmed on the same topic and partition (see noteWritten).
+	// It is sticky: the producer refuses every later write until the pipeline
+	// is restarted. Guarded by partitionsMu.
+	regressed error
 
 	// closeOnce, poisoned and closed implement the bounded produce wait and
 	// make Close idempotent and safe against a concurrent Produce (see
@@ -139,19 +180,32 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 		keyEncoder = kafkaConnectEncoder{}
 	}
 
-	return &FranzProducer{
-		client:            cl,
-		keyEncoder:        keyEncoder,
-		getTopic:          topicFn,
-		defaultTopic:      topic,
-		acksAll:           cfg.RequiredAcks() == kgo.AllISRAcks(),
-		batchBytes:        cfg.BatchBytes,
-		mirror:            cfg.Mirror,
-		allowLossyHeaders: cfg.AllowLossyHeaders,
-		produceTimeout:    cfg.ProduceTimeout,
-		partitions:        make(map[string]int32),
-		closed:            make(chan struct{}),
-	}, nil
+	p := &FranzProducer{
+		client:                      cl,
+		keyEncoder:                  keyEncoder,
+		getTopic:                    topicFn,
+		defaultTopic:                topic,
+		acksAll:                     cfg.RequiredAcks() == kgo.AllISRAcks(),
+		mirror:                      cfg.Mirror,
+		allowLossyHeaders:           cfg.AllowLossyHeaders,
+		produceTimeout:              cfg.ProduceTimeout,
+		describer:                   kadm.NewClient(cl),
+		now:                         time.Now,
+		allowUncheckedTopicConfig:   cfg.AllowUncheckedTopicConfig,
+		allowUnverifiableRecreation: cfg.AllowUnverifiableRecreation,
+		refreshInterval:             cfg.TopicConfigRefreshInterval,
+		batchBytes:                  cfg.BatchBytes,
+		maxMessageBytesOverride:     cfg.MaxMessageBytesOverride,
+		topicCfgs:                   make(map[string]cachedTopicConfig),
+		uncheckedWarned:             make(map[string]time.Time),
+		partitions:                  make(map[string]int32),
+		closed:                      make(chan struct{}),
+	}
+	if err := p.openMirrorChecks(ctx); err != nil {
+		cl.Close()
+		return nil, err
+	}
+	return p, nil
 }
 
 func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (int, error) {
@@ -248,15 +302,40 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 	if p.poisoned.Load() {
 		return 0, fmt.Errorf("%w: the producer is closed after a produce timeout", errProducerPoisoned)
 	}
+	// Invariant 3: a destination topic found to have been recreated is never
+	// written to again by this producer, and the refusal does not depend on a
+	// refresh interval or on the broker reporting topic IDs.
+	// guard: mirror-offset-regressed-refuse tests=^TestMirror_ConfirmedOffsetRegressionIsRefused$
+	if err := p.regressedError(); err != nil {
+		metricRecordFailures.WithLabelValues(metricCode(err)).Inc()
+		return 0, err
+	}
+
+	// Invariant 7: one deadline, computed once here, covers everything this call
+	// does: preparing every record (topic config and metadata reads, the
+	// partition wait of a grown topic), the enqueue loop, and the wait for
+	// confirmation. Each of those waits derives from it, so a batch of N records
+	// never takes N times a per-record wait. It never reads Record.Timestamp.
+	deadline := time.Now().Add(p.produceTimeout)
+	callCtx, cancelCall := context.WithDeadline(ctx, deadline)
+	defer cancelCall()
 
 	prepared := make([]*kgo.Record, len(records))
 	for i, r := range records {
-		rec, err := p.prepareRecord(ctx, r)
+		rec, err := p.prepareRecord(callCtx, r)
 		if err != nil {
-			// Invariant 1: nothing has been handed to the client yet (every
-			// record is prepared before the first Produce), so no record in
-			// this batch is written. Returning i would make the SDK ack
-			// records[:i], which were never produced.
+			// Invariant 1: nothing has been enqueued yet (every record is
+			// prepared before the first Produce), so none of the records is
+			// written. Returning i would make the SDK ack records[:i], which
+			// never reached Kafka.
+			if callCtx.Err() != nil && ctx.Err() == nil {
+				err = fmt.Errorf("%w: preparing record %d did not finish within produceTimeout (%s): %v",
+					ErrCodeProduceTimeout, i, p.produceTimeout, err)
+			}
+			metricRecordFailures.WithLabelValues(metricCode(err)).Inc()
+			if errors.Is(err, ErrCodeProduceTimeout) {
+				metricProduceTimeouts.WithLabelValues(topicLabel(ctx, p.defaultTopic)).Inc()
+			}
 			// guard: mirror-prepare-failure-acks-nothing tests=TestFranzProducer_Mirror_PrepareFailureAcksNothing
 			return 0, fmt.Errorf("failed to prepare record %d: %w", i, err)
 		}
@@ -268,13 +347,17 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		results[i] = errNotResolved
 	}
 
+	enqueueCtx := callCtx
+
 	var wg csync.WaitGroup
 	for i, rec := range prepared {
 		wg.Add(1)
-		p.client.Produce(ctx, rec, func(r *kgo.Record, err error) {
+		p.client.Produce(enqueueCtx, rec, func(r *kgo.Record, err error) {
 			results[i] = err
 			if err != nil {
 				p.recordPostEnqueueError(ctx, r, err)
+			} else {
+				p.noteWritten(r)
 			}
 			wg.Done()
 		})
@@ -288,7 +371,7 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 	defer stopFlush()
 	go p.unlinger(flushCtx)
 
-	waitErr := p.wait(ctx, &wg)
+	waitErr := p.wait(ctx, &wg, deadline)
 	if waitErr != nil {
 		// The wait ended without every promise resolving. Poison and close so
 		// the remaining promises resolve at once, then nack from the first
@@ -307,12 +390,14 @@ func (p *FranzProducer) produceMirror(ctx context.Context, records []opencdc.Rec
 		// times out, nothing is read and every record is nacked.
 		if err := wg.WaitTimeout(context.Background(), settleTimeout); err == nil {
 			n := firstNotConfirmed(results)
-			return n, p.produceWaitError(waitErr)
+			p.countConfirmed(ctx, prepared, results)
+			return n, p.produceWaitError(ctx, waitErr)
 		}
-		return 0, p.produceWaitError(waitErr)
+		return 0, p.produceWaitError(ctx, waitErr)
 	}
 
 	n := firstNotConfirmed(results)
+	p.countConfirmed(ctx, prepared, results)
 	if n < len(results) {
 		return n, fmt.Errorf("failed to produce record %d: %w", n, results[n])
 	}
@@ -334,14 +419,14 @@ func (p *FranzProducer) unlinger(ctx context.Context) {
 
 // wait blocks until every callback has run, produceTimeout expires, the caller
 // context is done, or the producer is closed.
-func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup) error {
+func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup, deadline time.Time) error {
 	done := make(chan struct{})
 	go func() {
 		(*sync.WaitGroup)(wg).Wait()
 		close(done)
 	}()
 
-	timer := time.NewTimer(p.produceTimeout)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 
 	select {
@@ -356,10 +441,20 @@ func (p *FranzProducer) wait(ctx context.Context, wg *csync.WaitGroup) error {
 	}
 }
 
-func (p *FranzProducer) produceWaitError(waitErr error) error {
+// countConfirmed counts the records whose promise resolved with nil.
+func (p *FranzProducer) countConfirmed(ctx context.Context, prepared []*kgo.Record, results []error) {
+	for i, err := range results {
+		if err == nil {
+			metricMirrorRecords.WithLabelValues(topicLabel(ctx, prepared[i].Topic)).Inc()
+		}
+	}
+}
+
+func (p *FranzProducer) produceWaitError(ctx context.Context, waitErr error) error {
 	if errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded) {
 		return fmt.Errorf("produce wait canceled: %w", waitErr)
 	}
+	metricProduceTimeouts.WithLabelValues(topicLabel(ctx, p.defaultTopic)).Inc()
 	return fmt.Errorf("%w: %v", ErrCodeProduceTimeout, waitErr)
 }
 
@@ -386,6 +481,21 @@ func (p *FranzProducer) recordPostEnqueueError(ctx context.Context, r *kgo.Recor
 	topic, partition := "", int32(0)
 	if r != nil {
 		topic, partition = r.Topic, r.Partition
+		t, part := partitionSeries(ctx, topic, partition)
+		metricPostEnqueueErrors.WithLabelValues(t, part).Inc()
+		if errors.Is(err, kerr.UnknownTopicOrPartition) {
+			// The topic or a partition is gone: read the count (and the topic
+			// ID) again before the next record.
+			p.invalidatePartitionCount(topic)
+			p.invalidateTopicConfig(topic)
+		}
+		if errors.Is(err, kerr.InvalidTimestamp) || errors.Is(err, kerr.MessageTooLarge) {
+			// The topic's timestamp or size configuration changed under us (or
+			// our estimate was wrong): the cached configuration is no longer
+			// trusted. The next record reads it again and fails closed if it
+			// cannot, instead of waiting for the interval.
+			p.invalidateTopicConfig(topic)
+		}
 	}
 	sdk.Logger(ctx).Warn().
 		Err(err).
@@ -437,7 +547,13 @@ func (p *FranzProducer) prepareMirrorRecord(ctx context.Context, r opencdc.Recor
 		rec.Topic = p.defaultTopic
 	}
 
+	if _, ok := r.Metadata[mirror.Headers]; !ok && p.allowLossyHeaders {
+		metricLossyHeaderFallback.WithLabelValues(topicLabel(ctx, rec.Topic)).Inc()
+	}
 	if err := p.checkMirrorPartition(ctx, r, rec.Topic, rec.Partition); err != nil {
+		return nil, err
+	}
+	if err := p.checkMirrorTopicConfig(ctx, rec.Topic, rec); err != nil {
 		return nil, err
 	}
 	return rec, nil
@@ -462,32 +578,107 @@ func (p *FranzProducer) checkMirrorPartition(ctx context.Context, r opencdc.Reco
 	}
 
 	if partition >= count {
-		// Refresh once: the topic may have been grown while the pipeline runs.
+		// The topic may have been grown while the pipeline runs: ask the broker.
 		if fresh, err := p.refreshPartitionCount(ctx, topic); err == nil {
 			count = fresh
 		}
 		if partition >= count {
-			return fmt.Errorf("%w: partition %d is out of range for topic %q with %d partitions",
+			return fmt.Errorf("%w: partition %d is out of range for topic %q with %d partitions "+
+				"(config path: mirror); create the topic with at least as many partitions as the source, or turn mirror off",
 				ErrCodePartitionOutOfRange, partition, topic, count)
+		}
+		// The broker has the partition, but the client's own metadata learns of
+		// it asynchronously (franz-go's MetadataMinAge is 5s) and a manual
+		// partitioner fails a record for a partition the client does not know.
+		// Force a refresh and wait, bounded, until the client knows it.
+		if err := p.waitForClientPartition(ctx, topic, partition); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+// knowsPartition reports whether the client has loaded the partition.
+// PartitionLeader reports a partition the client has not loaded as leader -1
+// with a nil error.
+func (p *FranzProducer) knowsPartition(topic string, partition int32) bool {
+	if p.clientKnowsPartition != nil {
+		return p.clientKnowsPartition(topic, partition)
+	}
+	leader, _, err := p.client.PartitionLeader(topic, partition)
+	return err == nil && leader >= 0
+}
+
+// partitionWait bounds waitForClientPartition.
+const partitionWait = 10 * time.Second
+
+// waitForClientPartition forces a client metadata refresh and waits up to
+// partitionWait for the client to know the partition. Past that the record
+// fails with KAFKA_PARTITION_OUT_OF_RANGE.
+func (p *FranzProducer) waitForClientPartition(ctx context.Context, topic string, partition int32) error {
+	wait := p.partitionWait
+	if wait <= 0 {
+		wait = partitionWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		if p.forceRefresh != nil {
+			p.forceRefresh()
+		} else {
+			p.client.ForceMetadataRefresh()
+		}
+		if p.knowsPartition(topic, partition) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: partition %d of topic %q exists on the broker but this client did not learn of it "+
+				"within %s (config path: mirror); retry, the record is not lost", ErrCodePartitionOutOfRange, partition, topic, wait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// destinationPartitionCount returns the destination's partition count, from the
+// cache while the entry is younger than one topicConfigRefreshInterval (an
+// entry with no read time does not expire), and from the broker otherwise. A
+// cached count that never expired would keep checking records against a topic
+// that has since been dropped and created again.
 func (p *FranzProducer) destinationPartitionCount(ctx context.Context, topic string) (int32, error) {
 	p.partitionsMu.Lock()
-	if c, ok := p.partitions[topic]; ok && c > 0 {
-		p.partitionsMu.Unlock()
+	c, ok := p.partitions[topic]
+	at, tracked := p.partitionsReadAt[topic]
+	fresh := ok && c > 0 && (!tracked || p.refreshInterval <= 0 || p.now().Sub(at) < p.refreshInterval)
+	p.partitionsMu.Unlock()
+	if fresh {
 		return c, nil
 	}
-	p.partitionsMu.Unlock()
 	return p.refreshPartitionCount(ctx, topic)
 }
 
-func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string) (int32, error) {
-	meta, err := kadm.NewClient(p.client).Metadata(ctx, topic)
+// invalidatePartitionCount drops the cached count of topic, so the next record
+// reads the broker. The remembered topic ID stays, to compare against.
+func (p *FranzProducer) invalidatePartitionCount(topic string) {
+	p.partitionsMu.Lock()
+	delete(p.partitions, topic)
+	p.partitionsMu.Unlock()
+}
+
+// readTopicDetail reads the metadata of topic and fails, with a coded error
+// for a missing topic, when it cannot be described.
+func (p *FranzProducer) readTopicDetail(ctx context.Context, topic string) (kadm.TopicDetail, error) {
+	var meta kadm.Metadata
+	var err error
+	if p.readMetadata != nil {
+		meta, err = p.readMetadata(ctx, topic)
+	} else {
+		meta, err = kadm.NewClient(p.client).Metadata(ctx, topic)
+	}
 	if err != nil {
-		return 0, fmt.Errorf("failed to read metadata for topic %q: %w", topic, err)
+		return kadm.TopicDetail{}, fmt.Errorf("failed to read metadata for topic %q: %w", topic, err)
 	}
 	td, ok := meta.Topics[topic]
 	if !ok || td.Err != nil {
@@ -495,21 +686,193 @@ func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string)
 			td.Err = kerr.UnknownTopicOrPartition
 		}
 		if errors.Is(td.Err, kerr.UnknownTopicOrPartition) {
-			return 0, fmt.Errorf("%w: topic %q does not exist", ErrCodeDestinationTopicMissing, topic)
+			return kadm.TopicDetail{}, fmt.Errorf("%w: topic %q does not exist", ErrCodeDestinationTopicMissing, topic)
 		}
-		return 0, fmt.Errorf("failed to read metadata for topic %q: %w", topic, td.Err)
+		return kadm.TopicDetail{}, fmt.Errorf("failed to read metadata for topic %q: %w", topic, td.Err)
+	}
+	return td, nil
+}
+
+// checkRecreationVerifiable decides on capability, never on broker identity:
+// whether this broker can tell a topic that was dropped and created again from
+// the one this pipeline started on is whether it reports a topic ID for it
+// (Metadata v10 or later; a broker that does not answers a zero ID).
+//
+// Invariant 3: without a topic ID no signal separates a recreated topic that
+// something else already refilled from a healthy one (the confirmed-offset and
+// end-offset checks see only what this producer wrote), so the records mirrored
+// before the recreate would be lost silently. Mirror mode therefore refuses to
+// run on such a topic unless the operator accepts that limit by name.
+func (p *FranzProducer) checkRecreationVerifiable(topic string, id kadm.TopicID) error {
+	var zero kadm.TopicID
+	// guard: mirror-recreation-unverifiable tests=^TestMirror_NoTopicIDRefusedUnlessAccepted$
+	if id != zero || p.allowUnverifiableRecreation {
+		return nil
+	}
+	return fmt.Errorf("%w: the broker reports no topic ID for %q (Metadata v10 or later is needed), so a topic "+
+		"dropped and created again while the pipeline runs cannot be told apart from the original once something "+
+		"else has refilled it, and the records mirrored before would be lost with no error (config path: "+
+		"allowUnverifiableRecreation). Use a broker that reports topic IDs, or set allowUnverifiableRecreation=true "+
+		"to run anyway: it accepts that a recreated topic refilled by another producer is not detected "+
+		"(a recreate that only this pipeline refills is still detected, best effort)",
+		ErrCodeMirrorRecreationUnverifiable, topic)
+}
+
+func (p *FranzProducer) refreshPartitionCount(ctx context.Context, topic string) (int32, error) {
+	td, err := p.readTopicDetail(ctx, topic)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.checkRecreationVerifiable(topic, td.ID); err != nil {
+		return 0, err
+	}
+
+	// Invariant 3, for a broker that reports no topic IDs (Redpanda v25.1.5 does
+	// not report them, checked): a topic dropped and created again has fewer records than this producer has
+	// confirmed written, which no append-only topic can. Only a recreated topic
+	// that has since grown past what was written is missed.
+	// guard: mirror-topic-reset-offsets tests=^TestMirror_DestinationTopicResetIsRefusedWithoutTopicIDs$
+	if err := p.checkNotReset(ctx, topic); err != nil {
+		return 0, err
+	}
+	p.partitionsMu.Lock()
+	defer p.partitionsMu.Unlock()
+
+	// Invariant 3: a destination topic that was dropped and created again while
+	// the pipeline runs is empty, but the mirror continues from the source's
+	// committed offset, so the destination would silently lack everything
+	// mirrored before. The topic ID tells the two apart (a broker that does not
+	// support topic IDs reports all zeros and is not covered). The new ID is
+	// not remembered: every later check fails too, until the operator restarts
+	// the pipeline, which is the decision to accept the new topic or re-seed.
+	var zero kadm.TopicID
+	// guard: mirror-topic-recreated tests=^TestMirror_DestinationTopicRecreatedIsRefused$
+	if prev, seen := p.topicIDs[topic]; seen && prev != zero && td.ID != zero && prev != td.ID {
+		return 0, fmt.Errorf("%w: topic %q was dropped and created again while the pipeline was running "+
+			"(topic ID %x, now %x); it no longer holds what was mirrored before (config path: mirror). "+
+			"Re-seed it: reset the source consumer group to the earliest retained offset and restart the pipeline, "+
+			"or restart it to accept the new, partial topic",
+			ErrCodeDestinationTopicRecreated, topic, prev[:], td.ID[:])
+	}
+	if p.topicIDs == nil {
+		p.topicIDs = make(map[string]kadm.TopicID)
+		p.partitionsReadAt = make(map[string]time.Time)
+	}
+	if p.partitionsReadAt == nil {
+		p.partitionsReadAt = make(map[string]time.Time)
+	}
+	if _, seen := p.topicIDs[topic]; !seen {
+		p.topicIDs[topic] = td.ID
 	}
 
 	// Kafka partition IDs are int32, so a topic cannot have more partitions
 	// than fit in an int32.
 	count := int32(len(td.Partitions)) //nolint:gosec // partition count fits int32 by protocol
-	p.partitionsMu.Lock()
 	p.partitions[topic] = count
-	p.partitionsMu.Unlock()
+	p.partitionsReadAt[topic] = p.now()
 	return count, nil
 }
 
+// regressedError returns the sticky error set by noteWritten, or nil.
+func (p *FranzProducer) regressedError() error {
+	p.partitionsMu.Lock()
+	defer p.partitionsMu.Unlock()
+	return p.regressed
+}
+
+// noteWritten remembers the highest confirmed offset per destination partition,
+// and notices a topic dropped and created again from the offsets alone.
+//
+// Invariant 3: an append-only log never confirms an offset at or below one it
+// already confirmed to the same producer on the same partition. A topic that
+// was dropped and created again restarts at offset 0, so the first record
+// written into it after the recreate is such a regression, however fast the
+// pipeline refills the new topic. That is the case the end-offset comparison in
+// checkNotReset cannot see (the new topic grows past the old end offset within
+// one refresh interval), and Redpanda reports no topic IDs to compare. The
+// record that revealed it is durable in the new topic, so its ack is correct;
+// what follows is not: regressed makes every later write fail.
+func (p *FranzProducer) noteWritten(r *kgo.Record) {
+	if r == nil || r.Offset < 0 {
+		return
+	}
+	p.partitionsMu.Lock()
+	defer p.partitionsMu.Unlock()
+	if p.written == nil {
+		p.written = make(map[string]map[int32]int64)
+	}
+	m := p.written[r.Topic]
+	if m == nil {
+		m = make(map[int32]int64)
+		p.written[r.Topic] = m
+	}
+	cur, ok := m[r.Partition]
+	// guard: mirror-offset-regressed-detect tests=^TestMirror_ConfirmedOffsetRegressionIsRefused$
+	if ok && r.Offset <= cur && p.regressed == nil {
+		p.regressed = fmt.Errorf("%w: topic %q partition %d confirmed a record at offset %d, but this pipeline "+
+			"already wrote up to offset %d: the topic was dropped and created again (or truncated) while the "+
+			"pipeline was running, and it no longer holds what was mirrored before (config path: mirror). "+
+			"Re-seed it: reset the source consumer group to the earliest retained offset and restart the pipeline, "+
+			"or restart it to accept the new, partial topic",
+			ErrCodeDestinationTopicRecreated, r.Topic, r.Partition, r.Offset, cur)
+		return
+	}
+	if !ok || r.Offset > cur {
+		m[r.Partition] = r.Offset
+	}
+}
+
+// checkNotReset compares the destination's end offsets with what this producer
+// has confirmed written. The broker call is made without partitionsMu, which
+// the produce callbacks take.
+func (p *FranzProducer) checkNotReset(ctx context.Context, topic string) error {
+	p.partitionsMu.Lock()
+	written := make(map[int32]int64, len(p.written[topic]))
+	for k, v := range p.written[topic] {
+		written[k] = v
+	}
+	p.partitionsMu.Unlock()
+	if len(written) == 0 {
+		return nil
+	}
+	var ends kadm.ListedOffsets
+	var err error
+	if p.listEndOffsets != nil {
+		ends, err = p.listEndOffsets(ctx, topic)
+	} else {
+		ends, err = kadm.NewClient(p.client).ListEndOffsets(ctx, topic)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read the end offsets of topic %q: %w", topic, err)
+	}
+	// Sorted, so the partition named in the error is the lowest one that
+	// fails and does not change from run to run (map order is random).
+	partitions := make([]int32, 0, len(written))
+	for partition := range written {
+		partitions = append(partitions, partition)
+	}
+	slices.Sort(partitions)
+	for _, partition := range partitions {
+		highest := written[partition]
+		end, ok := ends.Lookup(topic, partition)
+		if !ok || end.Err != nil {
+			return fmt.Errorf("failed to read the end offset of topic %q partition %d: %v", topic, partition, end.Err)
+		}
+		if end.Offset < highest+1 {
+			return fmt.Errorf("%w: topic %q partition %d ends at offset %d, but this pipeline already wrote up to "+
+				"offset %d: the topic was dropped and created again, or truncated (config path: mirror). "+
+				"Re-seed it: reset the source consumer group to the earliest retained offset and restart the pipeline, "+
+				"or restart it to accept the new, partial topic",
+				ErrCodeDestinationTopicRecreated, topic, partition, end.Offset, highest)
+		}
+	}
+	return nil
+}
+
 func (p *FranzProducer) Close(_ context.Context) error {
+	if p == nil {
+		return nil // never created: nothing to close
+	}
 	p.poisoned.Store(true)
 	p.closeOnce.Do(func() {
 		close(p.closed)

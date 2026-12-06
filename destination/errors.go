@@ -21,16 +21,27 @@ import "errors"
 // names follow the kafka mirror passthrough design in ConduitIO/conduit.
 var (
 	// Config validation.
-	ErrCodeMirrorAcks               = errors.New("KAFKA_MIRROR_ACKS")
-	ErrCodeDeliveryTimeoutWithTS    = errors.New("KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP")
-	ErrCodeMirrorFormatSet          = errors.New("KAFKA_MIRROR_FORMAT_SET")
-	ErrCodeProduceTimeoutOutOfRange = errors.New("KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE")
+	ErrCodeMirrorAcks                   = errors.New("KAFKA_MIRROR_ACKS")
+	ErrCodeDeliveryTimeoutWithTS        = errors.New("KAFKA_DELIVERY_TIMEOUT_WITH_TIMESTAMP")
+	ErrCodeMirrorFormatSet              = errors.New("KAFKA_MIRROR_FORMAT_SET")
+	ErrCodeProduceTimeoutOutOfRange     = errors.New("KAFKA_PRODUCE_TIMEOUT_OUT_OF_RANGE")
+	ErrCodeAllowUncheckedNeedsMirror    = errors.New("KAFKA_ALLOW_UNCHECKED_TOPIC_CONFIG_NEEDS_MIRROR")
+	ErrCodeAllowUnverifiableNeedsMirror = errors.New("KAFKA_ALLOW_UNVERIFIABLE_RECREATION_NEEDS_MIRROR")
+	ErrCodeRefreshIntervalOutOfRange    = errors.New("KAFKA_TOPIC_CONFIG_REFRESH_INTERVAL_OUT_OF_RANGE")
+
+	// Open refusals in mirror mode.
+	ErrCodeMirrorRecoveryUnbounded = errors.New("KAFKA_MIRROR_RECOVERY_UNBOUNDED")
+	// ErrCodeMirrorRecreationUnverifiable is returned at Open (and for a
+	// templated topic at its first record) when the broker reports no topic ID
+	// for the destination topic (a templated topic: at its first record).
+	ErrCodeMirrorRecreationUnverifiable = errors.New("KAFKA_MIRROR_RECREATION_UNVERIFIABLE")
 
 	// Record failures in mirror mode.
 	ErrCodePartitionInvalid          = errors.New("KAFKA_PARTITION_INVALID")
 	ErrCodePartitionOutOfRange       = errors.New("KAFKA_PARTITION_OUT_OF_RANGE")
 	ErrCodePartitionCountMismatch    = errors.New("KAFKA_PARTITION_COUNT_MISMATCH")
 	ErrCodeDestinationTopicMissing   = errors.New("KAFKA_DESTINATION_TOPIC_MISSING")
+	ErrCodeDestinationTopicRecreated = errors.New("KAFKA_DESTINATION_TOPIC_RECREATED")
 	ErrCodeHeadersInvalid            = errors.New("KAFKA_HEADERS_INVALID")
 	ErrCodeHeadersMissing            = errors.New("KAFKA_HEADERS_MISSING")
 	ErrCodeTimestampInvalid          = errors.New("KAFKA_TIMESTAMP_INVALID")
@@ -48,7 +59,19 @@ var (
 	ErrCodeDebeziumRecordUnencoded = errors.New("KAFKA_DEBEZIUM_RECORD_UNENCODED")
 	ErrCodePlanWithMirror          = errors.New("KAFKA_PLAN_WITH_MIRROR")
 
+	// Topic configuration checks (see topicconfig.go).
+	ErrCodeTopicConfigUnreadable       = errors.New("KAFKA_TOPIC_CONFIG_UNREADABLE")
+	ErrCodeTimestampTypeLogAppend      = errors.New("KAFKA_TIMESTAMP_TYPE_LOG_APPEND")
+	ErrCodeTimestampOutOfRange         = errors.New("KAFKA_TIMESTAMP_OUT_OF_RANGE")
+	ErrCodeTimestampOlderThanRetention = errors.New("KAFKA_TIMESTAMP_OLDER_THAN_RETENTION")
+
+	// Record size checks (see topicconfig.go).
+	ErrCodeRecordTooLarge            = errors.New("KAFKA_RECORD_TOO_LARGE")
+	ErrCodeBatchBytesExceedsTopicMax = errors.New("KAFKA_BATCH_BYTES_EXCEEDS_TOPIC_MAX")
+
 	// Metric names. The SDK has no connector metrics API yet, so they are
 	// reported as structured log fields with these names.
-	MetricPostEnqueueErrors = "kafka_destination_post_enqueue_errors_total"
+	MetricPostEnqueueErrors    = "kafka_destination_post_enqueue_errors_total"
+	MetricUncheckedTopicConfig = "kafka_destination_unchecked_topic_config"
+	MetricRefreshFailures      = "kafka_destination_topic_config_refresh_failures_total"
 )

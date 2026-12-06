@@ -55,6 +55,12 @@ func TestFranzProducer_Mirror_PrepareFailureAcksNothing(t *testing.T) {
 			// Seeded so the partition check does not need a broker.
 			partitions: map[string]int32{topic: 3},
 			closed:     make(chan struct{}),
+			// The topic configuration check is opted out of (it needs a
+			// broker); the failure under test happens before it anyway.
+			allowUncheckedTopicConfig: true,
+			now:                       time.Now,
+			refreshInterval:           time.Minute,
+			uncheckedWarned:           map[string]time.Time{},
 		}
 
 		n, err := p.Produce(context.Background(), records)
