@@ -210,6 +210,19 @@ func NewFranzProducer(ctx context.Context, cfg Config) (*FranzProducer, error) {
 
 func (p *FranzProducer) Produce(ctx context.Context, records []opencdc.Record) (int, error) {
 	if needsPlanPath(records) {
+		// Invariant 1: mirror mode and the plan path never share a batch. The
+		// plan path has no produce timeout, no confirmed-offset tracking
+		// (noteWritten) and no poisoning, so an ordinary record written next to
+		// a plan in a mirror producer would skip all three. Refuse the whole
+		// batch before anything is prepared or produced; n=0 acks nothing.
+		// guard: plan-batch-refused-in-mirror tests=^TestProduce_MirrorRefusesPlanBatches$
+		if p.mirror {
+			code := ErrCodePlanWithMirror
+			if !anyPlan(records) {
+				code = ErrCodeDebeziumRecordUnencoded
+			}
+			return 0, fmt.Errorf("%w: mirror mode copies records verbatim and cannot write a batch that holds a message plan or a Debezium-mode record", code)
+		}
 		return p.producePlans(ctx, records)
 	}
 
@@ -951,6 +964,16 @@ func (kafkaConnectEncoder) toStructuredData(d opencdc.Data) opencdc.Data {
 func needsPlanPath(records []opencdc.Record) bool {
 	for _, r := range records {
 		if isPlan(r) || isUnencodedDebezium(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyPlan reports whether any record is a message plan.
+func anyPlan(records []opencdc.Record) bool {
+	for _, r := range records {
+		if isPlan(r) {
 			return true
 		}
 	}

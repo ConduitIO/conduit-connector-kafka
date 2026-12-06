@@ -15,6 +15,7 @@
 package destination
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -158,5 +159,30 @@ func TestMessageWireBound(t *testing.T) {
 		if got-want > 128 {
 			t.Fatalf("size %d: bound %d is %d bytes above the exact count %d; the refusal window is too wide", size, got, got-want, want)
 		}
+	}
+}
+
+// Invariant 1: a mirror producer never writes a batch that holds a message plan.
+// The plan path skips the mirror produce timeout and confirmed-offset tracking,
+// so the ordinary record that shares the batch must not be written through it.
+// The refusal needs no client: nothing is prepared or produced, and n is 0.
+func TestProduce_MirrorRefusesPlanBatches(t *testing.T) {
+	plan := planRecord("{}")
+	ordinary := opencdc.Record{Key: opencdc.RawData("k"), Payload: opencdc.Change{After: opencdc.RawData("v")}}
+	unencoded := opencdc.Record{Metadata: opencdc.Metadata{metaDebeziumTopic: "t"}}
+
+	for name, batch := range map[string][]opencdc.Record{
+		"plan alone":              {plan},
+		"ordinary then plan":      {ordinary, plan},
+		"plan then ordinary":      {plan, ordinary},
+		"ordinary then unencoded": {ordinary, unencoded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			p := &FranzProducer{mirror: true}
+			n, err := p.Produce(context.Background(), batch)
+			is.Equal(n, 0)
+			is.True(errors.Is(err, ErrCodePlanWithMirror) || errors.Is(err, ErrCodeDebeziumRecordUnencoded))
+		})
 	}
 }
