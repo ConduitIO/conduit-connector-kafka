@@ -1,7 +1,7 @@
 # Kafka mirror: error codes and what to do
 
 One entry per code of `mirror` mode (`mirror: "true"` on the destination, `emitMirrorMetadata: "true"` on the
-source). Every code is a refusal: the record or the pipeline did not proceed, and nothing was acknowledged
+source). Every code except those under "Warnings" is a refusal: the record or the pipeline did not proceed, and nothing was acknowledged
 upstream for it. The codes appear in the pipeline status, the connector log and the
 `kafka_destination_record_failures_total{code}` metric.
 
@@ -77,6 +77,29 @@ the same names are log fields there.
 - **Remediation.** The message names the option: `mirror` needs `acks: all`, no `deliveryTimeout`, no
   `sdk.record.format`; `produceTimeout` is between 30s and 1h; `topicConfigRefreshInterval` is at least 10s;
   `allowUncheckedTopicConfig` and `allowUnverifiableRecreation` need `mirror`.
+
+### `KAFKA_SASL_REQUIRES_TLS`
+
+Applies to the source and the destination, mirror mode or not.
+
+- **Symptom.** The connector fails to open with config path `tls.enabled`.
+- **Diagnosis.** `saslMechanism` is set and `tls.enabled` is false, so the SASL credentials would be sent unencrypted.
+- **Remediation.** Set `tls.enabled` to `true`. Only on a trusted network, set `saslAllowPlaintext: "true"`: the
+  connector then starts and logs this code at WARN on every open.
+
+## Warnings
+
+Not refusals: the record is delivered.
+
+### `KAFKA_LEGACY_HEADER_OMITTED`
+
+- **Symptom.** The source logs the WARN once per header key, with `header_key_b64`, `topic`, `partition`, `offset`
+  and `invalid` (`key` or `value`); `kafka_source_legacy_header_omitted_total{topic}` counts the entries.
+- **Diagnosis.** `emitMirrorMetadata` is on and a Kafka header's key or value is not valid UTF-8, so its
+  `kafka.header.<key>` metadata entry is omitted. The raw bytes stay in `kafka.headers`, which is what the mirror
+  destination writes.
+- **Remediation.** None needed for mirroring. Fix the producer that writes non-UTF-8 header keys or values if
+  other consumers of the metadata need them.
 
 ## Refused per record
 
