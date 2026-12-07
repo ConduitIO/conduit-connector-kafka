@@ -133,9 +133,28 @@ type acceptanceV2Driver struct {
 }
 
 var (
-	_ sdk.AcceptanceReadAllDriver      = acceptanceV2Driver{}
-	_ sdk.AcceptanceProcessDeathDriver = acceptanceV2Driver{}
+	_ sdk.AcceptanceReadAllDriver         = acceptanceV2Driver{}
+	_ sdk.AcceptanceProcessDeathDriver    = acceptanceV2Driver{}
+	_ sdk.AcceptancePoisonRecordGenerator = acceptanceV2Driver{}
 )
+
+// poisonValueBytes is the size of the value of the poison record: above
+// acceptanceV2MaxBytes (the producer's batchBytes and the topic's
+// max.message.bytes), so the producer can never send it.
+const poisonValueBytes = acceptanceV2MaxBytes + 1<<20
+
+// GeneratePoisonRecord returns a record the destination always refuses: its
+// value is larger than the producer's batch size and the topic's
+// max.message.bytes, so the client fails its promise with a size error after
+// the record was enqueued, however the broker is loaded. DST-12 (the
+// write-count contract) puts it at the first, a middle and the last position
+// of a batch and checks that no record is acked without being stored
+// (invariant 1).
+func (d acceptanceV2Driver) GeneratePoisonRecord(t *testing.T, op opencdc.Operation) opencdc.Record {
+	rec := d.GenerateRecord(t, op)
+	rec.Payload.After = opencdc.RawData(make([]byte, poisonValueBytes))
+	return rec
+}
 
 // KilledSessionID names the consumer group membership of the source the suite
 // just killed. See killedSources for why the membership has to be released.

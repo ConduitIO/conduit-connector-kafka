@@ -196,7 +196,11 @@ specification:
 
     The acceptance suite v2 run (revision 2.1.0) claims per-key ordering for the
     source, a redelivery bound of 1000 records after a restart, and a
-    non-idempotent destination.
+    non-idempotent destination. The write-count check (DST-12) runs: the
+    suite's driver supplies a poison record, a value larger than `batchBytes`
+    that the producer always refuses, and the check places it first, in the
+    middle and last in a batch and verifies that every record the destination
+    acks is stored and the poison record is not acked.
 
     - **Redelivery bound.** The suite's default bound is 10. The source's bound,
       read from the code, is `commitOffsetsSize`: offsets are committed

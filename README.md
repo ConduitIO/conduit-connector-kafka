@@ -197,7 +197,11 @@ hold.
 
 The acceptance suite v2 run (revision 2.1.0) claims per-key ordering for the
 source, a redelivery bound of 1000 records after a restart, and a
-non-idempotent destination.
+non-idempotent destination. The write-count check (DST-12) runs: the
+suite's driver supplies a poison record, a value larger than `batchBytes`
+that the producer always refuses, and the check places it first, in the
+middle and last in a batch and verifies that every record the destination
+acks is stored and the poison record is not acked.
 
 - **Redelivery bound.** The suite's default bound is 10. The source's bound,
   read from the code, is `commitOffsetsSize`: offsets are committed
@@ -788,7 +792,9 @@ CI does this for both brokers and uploads the reports as artifacts. The
 connector claims source ordering per key, at most 1000 re-delivered records
 after a restart (above the suite's default of 10, so the report lists a
 `max_redelivery` waiver; see "Acceptance suite claims" above), and a
-non-idempotent destination. It uses
+non-idempotent destination. The write-count check (DST-12) runs against a
+poison record the driver supplies (a value larger than `batchBytes`, which the
+producer always refuses). It uses
 the suite's process-death hook: the suite kills a source in-process, which
 leaves its consumer group membership alive, and the hook closes the killed
 source's client without committing, which releases its partitions (see
