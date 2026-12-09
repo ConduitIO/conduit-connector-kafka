@@ -95,11 +95,13 @@ Not refusals: the record is delivered.
 
 - **Symptom.** The source logs the WARN once per header key, with `header_key_b64`, `topic`, `partition`, `offset`
   and `invalid` (`key` or `value`); `kafka_source_legacy_header_omitted_total{topic}` counts the entries.
-- **Diagnosis.** `emitMirrorMetadata` is on and a Kafka header's key or value is not valid UTF-8, so its
-  `kafka.header.<key>` metadata entry is omitted. The raw bytes stay in `kafka.headers`, which is what the mirror
+- **Diagnosis.** `emitMirrorMetadata` is on and a Kafka header's key is not valid UTF-8, so its
+  `kafka.header.<key>` metadata entry is omitted (a value that is not valid UTF-8 is emitted as base64 and listed
+  in `kafka.headers.marker`). The raw bytes stay in `kafka.headers`, which is what the mirror
   destination writes.
 - **Remediation.** None needed for mirroring. Fix the producer that writes non-UTF-8 header keys or values if
-  other consumers of the metadata need them.
+  other consumers of the metadata need them. To drop such a header from a non-mirror destination, edit
+  `kafka.headers`.
 
 ## Refused per record
 

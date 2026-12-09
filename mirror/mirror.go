@@ -164,8 +164,9 @@ func ParseNullMarker(s string) (bool, error) {
 	}
 }
 
-// headersMarkerVersion is the version of the HeadersMarker format.
-const headersMarkerVersion = 1
+// headersMarkerVersion is the version of the HeadersMarker format the source
+// writes. Version 1 (no "b64") is still read.
+const headersMarkerVersion = 2
 
 // headersMarker is the JSON value of the HeadersMarker metadata entry.
 type headersMarker struct {
@@ -179,6 +180,12 @@ type headersMarker struct {
 	// entry as emitted, sorted: with emitMirrorMetadata on the source omits
 	// the entry of a key or value that is not valid UTF-8.
 	Omitted []string `json:"omitted"`
+	// Encoded is the base64 of each header key whose kafka.header.<key> entry
+	// holds the standard padded base64 of the header value instead of its bytes,
+	// sorted: with emitMirrorMetadata on, a value that is not valid UTF-8 cannot
+	// be a protobuf string, so it is emitted this way and a processor can still
+	// edit or delete the entry. Version 2.
+	Encoded []string `json:"b64,omitempty"`
 }
 
 // HeadersState is what a HeadersMarker says the source emitted.
@@ -188,6 +195,8 @@ type HeadersState struct {
 	List, Entries string
 	// Omitted holds the header keys with no kafka.header.<key> entry.
 	Omitted map[string]bool
+	// Encoded holds the header keys whose entry is base64 of the value.
+	Encoded map[string]bool
 }
 
 // ListDigest returns the digest of a kafka.headers value.
@@ -222,8 +231,9 @@ func EntriesDigest(metadata map[string]string) string {
 // EncodeHeadersMarker returns the HeadersMarker value for a record whose
 // metadata the source has finished building: metadata must already hold
 // kafka.headers and the kafka.header.<key> entries it will emit, and headers
-// are the record's Kafka headers.
-func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader) string {
+// are the record's Kafka headers. encoded lists the header keys whose entry the
+// source emitted as base64 of the value (see EncodeEntryValue).
+func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader, encoded []string) string {
 	m := headersMarker{
 		Version: headersMarkerVersion,
 		List:    ListDigest(metadata[Headers]),
@@ -241,6 +251,10 @@ func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader)
 		}
 	}
 	sort.Strings(m.Omitted)
+	for _, k := range encoded {
+		m.Encoded = append(m.Encoded, base64.StdEncoding.EncodeToString([]byte(k)))
+	}
+	sort.Strings(m.Encoded)
 	b, err := json.Marshal(m)
 	if err != nil {
 		panic(fmt.Errorf("error marshaling %s: %w", HeadersMarker, err)) // cannot happen: strings and ints
@@ -262,7 +276,7 @@ func DecodeHeadersMarker(s string) (HeadersState, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return HeadersState{}, fmt.Errorf("invalid %s: trailing data", HeadersMarker)
 	}
-	if m.Version != headersMarkerVersion {
+	if m.Version != 1 && m.Version != headersMarkerVersion {
 		return HeadersState{}, fmt.Errorf("invalid %s: unsupported version %d", HeadersMarker, m.Version)
 	}
 	for _, d := range []string{m.List, m.Entries} {
@@ -278,5 +292,33 @@ func DecodeHeadersMarker(s string) (HeadersState, error) {
 		}
 		st.Omitted[string(key)] = true
 	}
+	if len(m.Encoded) > 0 {
+		if m.Version < 2 {
+			return HeadersState{}, fmt.Errorf("invalid %s: \"b64\" needs version 2", HeadersMarker)
+		}
+		st.Encoded = make(map[string]bool, len(m.Encoded))
+		for _, k := range m.Encoded {
+			key, err := base64.StdEncoding.Strict().DecodeString(k)
+			if err != nil {
+				return HeadersState{}, fmt.Errorf("invalid %s: b64 key is not standard padded base64: %w", HeadersMarker, err)
+			}
+			st.Encoded[string(key)] = true
+		}
+	}
 	return st, nil
+}
+
+// EncodeEntryValue returns the kafka.header.<key> entry value for a header
+// value that is not valid UTF-8: its standard padded base64. DecodeEntryValue
+// reverses it.
+func EncodeEntryValue(value []byte) string { return base64.StdEncoding.EncodeToString(value) }
+
+// DecodeEntryValue reverses EncodeEntryValue and fails on anything that is not
+// standard padded base64.
+func DecodeEntryValue(s string) ([]byte, error) {
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
+	if err != nil {
+		return nil, fmt.Errorf("not standard padded base64: %w", err)
+	}
+	return b, nil
 }

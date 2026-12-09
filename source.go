@@ -17,7 +17,6 @@ package kafka
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -182,6 +181,7 @@ func (s *Source) ReadN(ctx context.Context, n int) ([]opencdc.Record, error) {
 // once), which is what lets it touch s.partitionCounts without a lock.
 func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Record {
 	metadata := opencdc.Metadata{}
+	var encodedKeys []string // header keys whose kafka.header.<key> entry is base64
 	metadata.SetCollection(rec.Topic)
 	metadata.SetCreatedAt(rec.Timestamp)
 
@@ -190,7 +190,7 @@ func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Re
 		// value is not valid UTF-8 (the raw bytes stay in kafka.headers), then
 		// emit the lossless mirror metadata. See the kafka mirror passthrough
 		// design in ConduitIO/conduit.
-		s.emitLegacyHeaders(ctx, metadata, rec)
+		encodedKeys = s.emitLegacyHeaders(ctx, metadata, rec)
 		source.BuildMirrorMetadata(rec, s.partitionsFor(ctx, rec.Topic, rec.Partition), metadata)
 	} else {
 		for _, h := range rec.Headers {
@@ -214,7 +214,7 @@ func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Re
 	// which view a processor changed instead of guessing. In every mode.
 	// guard: source-emits-headers-marker tests=^TestSource_BuildRecord_EmitsFullHeaders$
 	if len(rec.Headers) > 0 {
-		metadata[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(metadata, rec.Headers)
+		metadata[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(metadata, rec.Headers, encodedKeys)
 	}
 
 	return sdk.Util.Source.NewRecordCreate(
@@ -234,28 +234,33 @@ func (s *Source) Ack(ctx context.Context, _ opencdc.Position) error {
 	return s.consumer.Ack(ctx)
 }
 
-// emitLegacyHeaders writes the kafka.header.<k> entries, omitting a header
-// whose key or value is not valid UTF-8 (so the record can cross a protobuf
-// hop; the raw bytes stay in kafka.headers). It is used only when
-// emitMirrorMetadata is on, per the mirror design's Decision 5.
-func (s *Source) emitLegacyHeaders(ctx context.Context, metadata opencdc.Metadata, rec *source.Record) {
+// emitLegacyHeaders writes the kafka.header.<k> entries when emitMirrorMetadata
+// is on. A header whose key is not valid UTF-8 cannot be a metadata key (so the
+// record could cross a protobuf hop) and is omitted; its raw bytes stay in
+// kafka.headers. A header whose value is not valid UTF-8 is emitted with the
+// base64 of the value, and its key is returned: without an entry a processor
+// could not delete it (a header the user removed would still be written). It
+// returns those keys, which the marker lists.
+func (s *Source) emitLegacyHeaders(ctx context.Context, metadata opencdc.Metadata, rec *source.Record) []string {
+	last := make(map[string][]byte, len(rec.Headers))
 	for _, h := range rec.Headers {
 		// Last value wins, matching the default view: a repeated key is judged
-		// on the value that would have won, so an omitted later value is never
-		// replaced by an earlier one.
-		metadata[MetadataKafkaHeaderPrefix+h.Key] = string(h.Value)
+		// on the value that would have won.
+		last[h.Key] = h.Value
 	}
-	for key, value := range metadata {
-		if !strings.HasPrefix(key, MetadataKafkaHeaderPrefix) {
-			continue
+	var encoded []string
+	for key, value := range last {
+		switch {
+		case !utf8.ValidString(key):
+			s.mirrorHeaderTracker.record(ctx, rec, key, false)
+		case !utf8.Valid(value):
+			metadata[MetadataKafkaHeaderPrefix+key] = mirror.EncodeEntryValue(value)
+			encoded = append(encoded, key)
+		default:
+			metadata[MetadataKafkaHeaderPrefix+key] = string(value)
 		}
-		headerKey := strings.TrimPrefix(key, MetadataKafkaHeaderPrefix)
-		if utf8.ValidString(headerKey) && utf8.ValidString(value) {
-			continue
-		}
-		delete(metadata, key)
-		s.mirrorHeaderTracker.record(ctx, rec, headerKey, utf8.ValidString(headerKey))
 	}
+	return encoded
 }
 
 // partitionsFor returns the cached partition count for topic, refreshing it

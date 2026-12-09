@@ -183,6 +183,22 @@ func TestDestination_Integration_HeadersNonMirrorRemoval(t *testing.T) {
 			},
 			nil,
 		},
+		"mirror: delete every entry": {
+			map[string]string{"emitMirrorMetadata": "true"},
+			func(r *opencdc.Record) {
+				for k := range r.Metadata {
+					if strings.HasPrefix(k, "kafka.header.") {
+						delete(r.Metadata, k)
+					}
+				}
+			},
+			nil,
+		},
+		"mirror: delete the binary entry": {
+			map[string]string{"emitMirrorMetadata": "true"},
+			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.bin") },
+			[]kgo.RecordHeader{in[0], in[2]},
+		},
 		"mirror: delete secret": {
 			map[string]string{"emitMirrorMetadata": "true"},
 			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.secret") },

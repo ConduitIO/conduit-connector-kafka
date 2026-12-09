@@ -83,13 +83,19 @@ func TestRecordHeaders_None(t *testing.T) {
 // value is not valid UTF-8) and the marker.
 func emitted(headers []kgo.RecordHeader, mirrorMode bool) opencdc.Metadata {
 	md := opencdc.Metadata{mirror.Headers: mirror.EncodeHeaders(headers)}
+	var encoded []string
 	for _, h := range headers {
-		if mirrorMode && (!utf8.ValidString(h.Key) || !utf8.ValidString(string(h.Value))) {
-			continue
+		switch {
+		case mirrorMode && !utf8.ValidString(h.Key):
+			// no entry
+		case mirrorMode && !utf8.Valid(h.Value):
+			md[mirror.HeaderPrefix+h.Key] = mirror.EncodeEntryValue(h.Value)
+			encoded = append(encoded, h.Key)
+		default:
+			md[mirror.HeaderPrefix+h.Key] = string(h.Value)
 		}
-		md[mirror.HeaderPrefix+h.Key] = string(h.Value)
 	}
-	md[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(md, headers)
+	md[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(md, headers, encoded)
 	return md
 }
 
@@ -144,6 +150,19 @@ func TestRecordHeaders_Marker(t *testing.T) {
 				func(m opencdc.Metadata) { delete(m, "kafka.header.secret") },
 				without(testList, "secret"), nil,
 			},
+			"binary entry removed": {
+				func(m opencdc.Metadata) { delete(m, "kafka.header.bin") },
+				without(testList, "bin"), nil,
+			},
+			"binary entry edited": {
+				func(m opencdc.Metadata) {
+					m["kafka.header.bin"] = map[bool]string{false: "text", true: mirror.EncodeEntryValue([]byte("text"))}[mirrorMode]
+				},
+				func() []kgo.RecordHeader {
+					out := without(testList, "bin")
+					return append(out[:3:3], append([]kgo.RecordHeader{{Key: "bin", Value: []byte("text")}}, out[3:]...)...)
+				}(), nil,
+			},
 			"every entry removed removes every header the entries carry": {
 				func(m opencdc.Metadata) {
 					for k := range m {
@@ -152,9 +171,9 @@ func TestRecordHeaders_Marker(t *testing.T) {
 						}
 					}
 				},
-				// With emitMirrorMetadata the source never emitted an entry for bin,
-				// so its absence says nothing and the header stays.
-				map[bool][]kgo.RecordHeader{false: nil, true: {{Key: "bin", Value: []byte{0xff, 0xfe}}}}[mirrorMode], nil,
+				// Binary values too, in both modes: with emitMirrorMetadata the
+				// entry holds the base64 of the value.
+				nil, nil,
 			},
 			"only the list changed writes the list": {
 				func(m opencdc.Metadata) { m[mirror.Headers] = editedList },
@@ -180,7 +199,7 @@ func TestRecordHeaders_Marker(t *testing.T) {
 				nil, ErrCodeHeadersMarkerInvalid,
 			},
 			"marker of another version fails": {
-				func(m opencdc.Metadata) { m[mirror.HeadersMarker] = `{"v":2,"list":"","entries":"","omitted":[]}` },
+				func(m opencdc.Metadata) { m[mirror.HeadersMarker] = `{"v":3,"list":"","entries":"","omitted":[]}` },
 				nil, ErrCodeHeadersMarkerInvalid,
 			},
 			"malformed list fails": {

@@ -18,6 +18,7 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-kafka/mirror"
@@ -94,7 +95,7 @@ func TestSource_Read(t *testing.T) {
 	is.NoErr(err)
 	is.True(got.Metadata[opencdc.MetadataReadAt] != "")
 	want.Metadata[opencdc.MetadataReadAt] = got.Metadata[opencdc.MetadataReadAt]
-	want.Metadata["kafka.headers.marker"] = mirror.EncodeHeadersMarker(want.Metadata, rec.Headers)
+	want.Metadata["kafka.headers.marker"] = mirror.EncodeHeadersMarker(want.Metadata, rec.Headers, nil)
 	is.Equal(cmp.Diff(want, got, cmpopts.IgnoreUnexported(opencdc.Record{})), "")
 }
 
@@ -137,13 +138,17 @@ func TestSource_BuildRecord_EmitsFullHeaders(t *testing.T) {
 }
 
 // TestSource_BuildRecord_MirrorMarker: with emitMirrorMetadata on the marker is
-// emitted too and lists the keys left out of the kafka.header.<key> entries.
+// emitted too. A binary value gets a kafka.header.<key> entry holding its
+// base64 (so a processor can delete it) and its key is listed as encoded; a
+// binary key has no entry (it cannot be a metadata key) and is listed as
+// omitted.
 func TestSource_BuildRecord_MirrorMarker(t *testing.T) {
 	is := is.New(t)
 	rec := test.GenerateFranzRecords(0, 0, "foo")[0]
 	rec.Headers = []kgo.RecordHeader{
 		{Key: "text", Value: []byte("t")},
 		{Key: "bin", Value: []byte{0xff, 0xfe}},
+		{Key: string([]byte{0xff}), Value: []byte("v")},
 	}
 	consumer := source.NewMockConsumer(gomock.NewController(t))
 	consumer.EXPECT().PartitionCount(gomock.Any(), rec.Topic).Return(int32(1), nil).AnyTimes()
@@ -152,11 +157,15 @@ func TestSource_BuildRecord_MirrorMarker(t *testing.T) {
 	s := &Source{consumer: consumer, config: test.ParseConfigMap[source.Config](t, cfgMap)}
 	got := s.buildRecord(context.Background(), (*source.Record)(rec))
 
-	_, hasBin := got.Metadata["kafka.header.bin"]
-	is.True(!hasBin)
+	is.Equal(got.Metadata["kafka.header.bin"], mirror.EncodeEntryValue([]byte{0xff, 0xfe}))
+	is.Equal(got.Metadata["kafka.header.text"], "t")
 	st, err := mirror.DecodeHeadersMarker(got.Metadata["kafka.headers.marker"])
 	is.NoErr(err)
 	is.Equal(st.List, mirror.ListDigest(got.Metadata["kafka.headers"]))
 	is.Equal(st.Entries, mirror.EntriesDigest(got.Metadata))
-	is.Equal(st.Omitted, map[string]bool{"bin": true})
+	is.Equal(st.Encoded, map[string]bool{"bin": true})
+	is.Equal(st.Omitted, map[string]bool{string([]byte{0xff}): true})
+	for k, v := range got.Metadata {
+		is.True(utf8.ValidString(k) && utf8.ValidString(v)) // protobuf-safe
+	}
 }

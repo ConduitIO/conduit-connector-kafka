@@ -114,6 +114,18 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 			"change one of them, or remove %s to write what is there",
 			ErrCodeHeadersConflict, mirror.Headers, mirror.HeaderPrefix, mirror.HeadersMarker)
 	case entriesChanged:
+		for key := range state.Encoded {
+			v, ok := entries[key]
+			if !ok {
+				continue
+			}
+			raw, err := mirror.DecodeEntryValue(v)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s%s holds a binary value and must be standard padded base64: %v",
+					ErrCodeHeadersInvalid, mirror.HeaderPrefix, key, err)
+			}
+			entries[key] = string(raw)
+		}
 		return reconcileHeaders(list, entries, state.Omitted), nil
 	default:
 		return list, nil

@@ -139,7 +139,7 @@ func TestParseNullMarker(t *testing.T) {
 func TestHeadersMarker_RoundTripAndDigests(t *testing.T) {
 	headers := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}}
 	md := map[string]string{Headers: EncodeHeaders(headers), HeaderPrefix + "a": "1"} // bin omitted
-	st, err := DecodeHeadersMarker(EncodeHeadersMarker(md, headers))
+	st, err := DecodeHeadersMarker(EncodeHeadersMarker(md, headers, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +166,9 @@ func TestDecodeHeadersMarker_RejectsMalformed(t *testing.T) {
 	for name, in := range map[string]string{
 		"not json":       "{",
 		"unknown field":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[],"x":1}`,
-		"version":        `{"v":2,"list":"` + d + `","entries":"` + d + `","omitted":[]}`,
+		"version":        `{"v":3,"list":"` + d + `","entries":"` + d + `","omitted":[]}`,
 		"short digest":   `{"v":1,"list":"00","entries":"` + d + `","omitted":[]}`,
+		"b64 needs v2":   `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[],"b64":["YQ=="]}`,
 		"bad base64 key": `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":["!"]}`,
 		"trailing data":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[]} {}`,
 	} {

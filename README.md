@@ -61,10 +61,15 @@ and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
-With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
-entry instead (the raw bytes stay in `kafka.headers`) and logs
-`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
-base64 in `header_key_b64`, and counts the entries in
+With `emitMirrorMetadata` on, the record stays safe to marshal: a header whose
+value is not valid UTF-8 gets a `kafka.header.<key>` entry holding the
+standard padded base64 of the value, and its key is listed in the `b64` field
+of `kafka.headers.marker`, so a processor can edit or delete the entry (edit
+it with base64, or edit `kafka.headers`). A header whose key is not valid
+UTF-8 cannot be a metadata key: the source omits its entry (the raw bytes stay
+in `kafka.headers`, and deleting such a header means editing `kafka.headers`)
+and logs `KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the
+key as base64 in `header_key_b64`, and counts the entries in
 `kafka_source_legacy_header_omitted_total`. The record is still delivered.
 
 ### Batching
@@ -132,8 +137,9 @@ are never written as a header.
     value, at the position of the key's first element. An entry for a key not
     in the list is appended. A key of the list with no entry is removed,
     unless the source never emitted an entry for it, so with
-    `emitMirrorMetadata` on a header with a binary value is removed by editing
-    `kafka.headers`;
+    `emitMirrorMetadata` on a header with a binary key is removed by editing
+    `kafka.headers`. The entry of a header whose value is not valid UTF-8
+    holds the base64 of the value when the marker lists the key in `b64`;
   - only `kafka.headers` changed: the list is written;
   - both changed, `kafka.headers` removed, or a marker that does not describe
     the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Change one of
