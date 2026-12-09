@@ -92,6 +92,52 @@ connector SDK:
 See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
 info on configuring the output format.
 
+### Headers
+
+Outside mirror mode the destination writes the record's Kafka headers. It
+reads only the `kafka.header.<name>` metadata entries, `kafka.headers` and
+`kafka.headers.marker`; `opencdc.*`, `conduit.*` and every other metadata key
+are never written as a header.
+
+- Without `kafka.headers` (a record from another producer) it writes one
+  header per `kafka.header.<name>` entry, ordered by name. The value is the
+  entry's bytes verbatim, binary included, and an empty entry is an empty
+  value. Repeated keys and null values cannot be restored from these
+  entries.
+- With `kafka.headers` (the Kafka source emits it) the list is the source of
+  truth: order, repeated keys, binary keys and values, and null against
+  empty values arrive unchanged. The source also emits
+  `kafka.headers.marker`: a digest of the list, a digest of the
+  `kafka.header.<name>` entries as emitted, and the keys it left out of the
+  entries (with `emitMirrorMetadata` on, a key or value that is not valid
+  UTF-8). The destination compares the digests with what it received:
+  - neither changed: the list is written;
+  - only the entries changed (a processor edited, added or removed
+    `kafka.header.<name>` entries): the changes are applied to the list. An
+    entry equal to the last value of its key leaves the key as the list has
+    it. A different entry replaces all values of that key with the one
+    value, at the position of the key's first element. An entry for a key not
+    in the list is appended. A key of the list with no entry is removed,
+    unless the source never emitted an entry for it, so with
+    `emitMirrorMetadata` on a header with a binary value is removed by editing
+    `kafka.headers`;
+  - only `kafka.headers` changed: the list is written;
+  - both changed, `kafka.headers` removed, or a marker that does not describe
+    the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Change one of
+    them, or remove `kafka.headers.marker` to write the list as it is.
+- A `kafka.headers` without a marker (a source that predates it) is written
+  as the list, and the record fails with `KAFKA_HEADERS_CONFLICT` if the
+  `kafka.header.<name>` entries disagree with it.
+
+A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID` and a
+malformed marker with `KAFKA_HEADERS_MARKER_INVALID`. A header is written,
+edited or removed by the user, never dropped silently. To send records
+without headers, remove `kafka.headers`, `kafka.headers.marker` and the
+`kafka.header.*` entries with a processor. Before
+[#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)
+the destination dropped all headers outside mirror mode: consumers of the
+destination topic now see them.
+
 ### Batching
 
 Batching can also be configured using connector SDK provided options:

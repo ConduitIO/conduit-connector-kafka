@@ -20,9 +20,13 @@
 package mirror
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +46,13 @@ const (
 	Headers       = "kafka.headers"
 	KeyNull       = "kafka.key.null"
 	ValueNull     = "kafka.value.null"
+
+	// HeadersMarker records what the source emitted for the headers of a
+	// record, so a destination can tell which view a processor changed: a
+	// digest of kafka.headers, a digest of the kafka.header.<key> entries, and
+	// the keys the source left out of the entries. See HeadersMarkerValue. It
+	// does not start with HeaderPrefix, so it is never a header.
+	HeadersMarker = "kafka.headers.marker"
 
 	// HeaderPrefix is the prefix of the lossy kafka.header.<key> metadata
 	// entries, which the destination reads only under allowLossyHeaders.
@@ -151,4 +162,121 @@ func ParseNullMarker(s string) (bool, error) {
 	default:
 		return false, fmt.Errorf("not a boolean null marker")
 	}
+}
+
+// headersMarkerVersion is the version of the HeadersMarker format.
+const headersMarkerVersion = 1
+
+// headersMarker is the JSON value of the HeadersMarker metadata entry.
+type headersMarker struct {
+	Version int `json:"v"`
+	// List is the hex SHA-256 of the kafka.headers value as emitted.
+	List string `json:"list"`
+	// Entries is the hex SHA-256 of the kafka.header.<key> entries as emitted
+	// (see EntriesDigest).
+	Entries string `json:"entries"`
+	// Omitted is the base64 of each header key that has no kafka.header.<key>
+	// entry as emitted, sorted: with emitMirrorMetadata on the source omits
+	// the entry of a key or value that is not valid UTF-8.
+	Omitted []string `json:"omitted"`
+}
+
+// HeadersState is what a HeadersMarker says the source emitted.
+type HeadersState struct {
+	// List and Entries are the digests of the emitted kafka.headers value and
+	// of the emitted kafka.header.<key> entries.
+	List, Entries string
+	// Omitted holds the header keys with no kafka.header.<key> entry.
+	Omitted map[string]bool
+}
+
+// ListDigest returns the digest of a kafka.headers value.
+func ListDigest(headers string) string {
+	sum := sha256.Sum256([]byte(headers))
+	return hex.EncodeToString(sum[:])
+}
+
+// EntriesDigest returns the digest of the kafka.header.<key> entries of a
+// metadata map: SHA-256 over the entries sorted by key, each as a length
+// prefixed key and value, so no two different sets of entries share a digest
+// by concatenation.
+func EntriesDigest(metadata map[string]string) string {
+	keys := make([]string, 0, len(metadata))
+	for k := range metadata {
+		if strings.HasPrefix(k, HeaderPrefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	var n [binary.MaxVarintLen64]byte
+	for _, k := range keys {
+		for _, part := range []string{k, metadata[k]} {
+			h.Write(n[:binary.PutUvarint(n[:], uint64(len(part)))])
+			h.Write([]byte(part))
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// EncodeHeadersMarker returns the HeadersMarker value for a record whose
+// metadata the source has finished building: metadata must already hold
+// kafka.headers and the kafka.header.<key> entries it will emit, and headers
+// are the record's Kafka headers.
+func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader) string {
+	m := headersMarker{
+		Version: headersMarkerVersion,
+		List:    ListDigest(metadata[Headers]),
+		Entries: EntriesDigest(metadata),
+		Omitted: []string{},
+	}
+	seen := make(map[string]bool, len(headers))
+	for _, h := range headers {
+		if seen[h.Key] {
+			continue
+		}
+		seen[h.Key] = true
+		if _, ok := metadata[HeaderPrefix+h.Key]; !ok {
+			m.Omitted = append(m.Omitted, base64.StdEncoding.EncodeToString([]byte(h.Key)))
+		}
+	}
+	sort.Strings(m.Omitted)
+	b, err := json.Marshal(m)
+	if err != nil {
+		panic(fmt.Errorf("error marshaling %s: %w", HeadersMarker, err)) // cannot happen: strings and ints
+	}
+	return string(b)
+}
+
+// DecodeHeadersMarker decodes a HeadersMarker value strictly: unknown fields,
+// another version, a digest that is not 64 hex characters, a key that is not
+// standard padded base64 and trailing content all fail.
+func DecodeHeadersMarker(s string) (HeadersState, error) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.DisallowUnknownFields()
+	var m headersMarker
+	if err := dec.Decode(&m); err != nil {
+		return HeadersState{}, fmt.Errorf("invalid %s: %w", HeadersMarker, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return HeadersState{}, fmt.Errorf("invalid %s: trailing data", HeadersMarker)
+	}
+	if m.Version != headersMarkerVersion {
+		return HeadersState{}, fmt.Errorf("invalid %s: unsupported version %d", HeadersMarker, m.Version)
+	}
+	for _, d := range []string{m.List, m.Entries} {
+		if b, err := hex.DecodeString(d); err != nil || len(b) != sha256.Size {
+			return HeadersState{}, fmt.Errorf("invalid %s: digest %q is not a SHA-256 in hex", HeadersMarker, d)
+		}
+	}
+	st := HeadersState{List: m.List, Entries: m.Entries, Omitted: make(map[string]bool, len(m.Omitted))}
+	for _, k := range m.Omitted {
+		key, err := base64.StdEncoding.Strict().DecodeString(k)
+		if err != nil {
+			return HeadersState{}, fmt.Errorf("invalid %s: omitted key is not standard padded base64: %w", HeadersMarker, err)
+		}
+		st.Omitted[string(key)] = true
+	}
+	return st, nil
 }

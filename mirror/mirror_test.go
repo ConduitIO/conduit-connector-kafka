@@ -135,3 +135,44 @@ func TestParseNullMarker(t *testing.T) {
 	_, err = ParseNullMarker("TRUE")
 	is.True(err != nil)
 }
+
+func TestHeadersMarker_RoundTripAndDigests(t *testing.T) {
+	headers := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}}
+	md := map[string]string{Headers: EncodeHeaders(headers), HeaderPrefix + "a": "1"} // bin omitted
+	st, err := DecodeHeadersMarker(EncodeHeadersMarker(md, headers))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.List != ListDigest(md[Headers]) || st.Entries != EntriesDigest(md) {
+		t.Fatalf("digests do not match: %+v", st)
+	}
+	if len(st.Omitted) != 1 || !st.Omitted["bin"] {
+		t.Fatalf("omitted = %v, want only bin", st.Omitted)
+	}
+	// The entries digest ignores other metadata and changes with any entry.
+	before := EntriesDigest(md)
+	md["other"] = "x"
+	if EntriesDigest(md) != before {
+		t.Fatal("digest changed with a non-header key")
+	}
+	md[HeaderPrefix+"a"] = "2"
+	if EntriesDigest(md) == before {
+		t.Fatal("digest did not change with an entry")
+	}
+}
+
+func TestDecodeHeadersMarker_RejectsMalformed(t *testing.T) {
+	d := strings.Repeat("0", 64)
+	for name, in := range map[string]string{
+		"not json":       "{",
+		"unknown field":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[],"x":1}`,
+		"version":        `{"v":2,"list":"` + d + `","entries":"` + d + `","omitted":[]}`,
+		"short digest":   `{"v":1,"list":"00","entries":"` + d + `","omitted":[]}`,
+		"bad base64 key": `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":["!"]}`,
+		"trailing data":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[]} {}`,
+	} {
+		if _, err := DecodeHeadersMarker(in); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
