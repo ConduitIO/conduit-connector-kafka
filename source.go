@@ -23,6 +23,7 @@ import (
 
 	"github.com/conduitio/conduit-commons/lang"
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-kafka/mirror"
 	"github.com/conduitio/conduit-connector-kafka/source"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
@@ -195,10 +196,25 @@ func (s *Source) buildRecord(ctx context.Context, rec *source.Record) opencdc.Re
 		for _, h := range rec.Headers {
 			metadata[MetadataKafkaHeaderPrefix+h.Key] = string(h.Value)
 		}
+		// Invariant 6: kafka.headers is the source of truth for the headers: the
+		// full ordered list, repeated keys, binary and null against empty
+		// values. The kafka.header.<name> entries above are a last-value-wins
+		// view kept for existing processors; alone they collapse a repeated key.
+		// guard: source-emits-full-headers tests=^TestSource_BuildRecord_EmitsFullHeaders$
+		if len(rec.Headers) > 0 {
+			metadata[mirror.Headers] = mirror.EncodeHeaders(rec.Headers)
+		}
 		// Invariant 6: the entries above are emitted unchanged, never escaped
 		// or replaced, including ones that are not valid UTF-8. Those are
 		// reported here (issue #319); see nonUTF8HeaderTracker.
 		s.nonUTF8Headers.observe(ctx, rec, metadata)
+	}
+
+	// Invariant 6: the marker records what was emitted, so a destination can tell
+	// which view a processor changed instead of guessing. In every mode.
+	// guard: source-emits-headers-marker tests=^TestSource_BuildRecord_EmitsFullHeaders$
+	if len(rec.Headers) > 0 {
+		metadata[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(metadata, rec.Headers)
 	}
 
 	return sdk.Util.Source.NewRecordCreate(

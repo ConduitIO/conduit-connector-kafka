@@ -16,10 +16,12 @@ package kafka
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-kafka/mirror"
 	"github.com/conduitio/conduit-connector-kafka/test"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/google/uuid"
@@ -29,7 +31,7 @@ import (
 
 // copyNonMirror runs src records through a Kafka source and a non-mirror Kafka
 // destination, one record at a time, and returns what arrived in dstTopic.
-func copyNonMirror(t *testing.T, srcExtra map[string]string, in []*kgo.Record) []*kgo.Record {
+func copyNonMirror(t *testing.T, srcExtra map[string]string, in []*kgo.Record, edit func(*opencdc.Record)) []*kgo.Record {
 	is := is.New(t)
 	ctx := context.Background()
 
@@ -66,6 +68,9 @@ func copyNonMirror(t *testing.T, srcExtra map[string]string, in []*kgo.Record) [
 		rec, err := src.Read(readCtx)
 		cancel()
 		is.NoErr(err)
+		if edit != nil {
+			edit(&rec) // what a processor between source and destination does
+		}
 		n, err := dst.Write(ctx, []opencdc.Record{rec})
 		is.NoErr(err)
 		is.Equal(n, 1)
@@ -75,31 +80,25 @@ func copyNonMirror(t *testing.T, srcExtra map[string]string, in []*kgo.Record) [
 }
 
 // TestDestination_Integration_HeadersNonMirror is the regression test for
-// #380: a non-mirror Kafka-to-Kafka pipeline with the default source dropped
-// every header. With the default source, each key arrives once (the source
-// keeps the last value of a repeated key), binary and empty values byte for
-// byte. It runs on Kafka and Redpanda (see the Makefile).
+// #380 and #382: a non-mirror Kafka-to-Kafka pipeline with the default source
+// dropped every header, and the source collapsed a repeated key. The header
+// list arrives identical: order, a repeated key, a binary value, an empty
+// value and a null value. It runs on Kafka and Redpanda (see the Makefile).
 func TestDestination_Integration_HeadersNonMirror(t *testing.T) {
 	is := is.New(t)
-	got := copyNonMirror(t, nil, []*kgo.Record{{
-		Key:   []byte("k"),
-		Value: []byte("v"),
-		Headers: []kgo.RecordHeader{
-			{Key: "text", Value: []byte("hello")},
-			{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}},
-			{Key: "empty", Value: []byte{}},
-			{Key: "r", Value: []byte("1")},
-			{Key: "r", Value: []byte("2")},
-		},
-	}})
-	is.Equal(len(got), 1)
-	// Ordered by key, one entry per key; r is the last value.
-	is.Equal(got[0].Headers, []kgo.RecordHeader{
-		{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}},
-		{Key: "empty", Value: []byte{}},
-		{Key: "r", Value: []byte("2")},
+	want := []kgo.RecordHeader{
 		{Key: "text", Value: []byte("hello")},
-	})
+		{Key: "r", Value: []byte("1")},
+		{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}},
+		{Key: "r", Value: []byte("2")},
+		{Key: "empty", Value: []byte{}},
+		{Key: "null", Value: nil},
+	}
+	got := copyNonMirror(t, nil, []*kgo.Record{{
+		Key: []byte("k"), Value: []byte("v"), Headers: want,
+	}}, nil)
+	is.Equal(len(got), 1)
+	is.Equal(got[0].Headers, want)
 }
 
 // TestDestination_Integration_HeadersNonMirrorExact: with the source's
@@ -118,7 +117,99 @@ func TestDestination_Integration_HeadersNonMirrorExact(t *testing.T) {
 	}
 	got := copyNonMirror(t, map[string]string{"emitMirrorMetadata": "true"}, []*kgo.Record{{
 		Key: []byte("k"), Value: []byte("v"), Headers: want,
-	}})
+	}}, nil)
 	is.Equal(len(got), 1)
 	is.Equal(got[0].Headers, want)
+}
+
+// TestDestination_Integration_HeadersNonMirrorProcessorEdit: a processor that
+// edits, adds and removes kafka.header.<key> entries between the default
+// source and the destination changes the headers accordingly and the rest of
+// the list arrives unchanged. Before the reconciliation such a record failed.
+func TestDestination_Integration_HeadersNonMirrorProcessorEdit(t *testing.T) {
+	is := is.New(t)
+	in := []kgo.RecordHeader{
+		{Key: "r", Value: []byte("1")},
+		{Key: "keep", Value: []byte{0xff, 0x00}},
+		{Key: "r", Value: []byte("2")},
+		{Key: "drop", Value: []byte("d")},
+		{Key: "edit", Value: []byte("old")},
+	}
+	got := copyNonMirror(t, nil, []*kgo.Record{{
+		Key: []byte("k"), Value: []byte("v"), Headers: in,
+	}}, func(rec *opencdc.Record) {
+		delete(rec.Metadata, "kafka.header.drop")
+		rec.Metadata["kafka.header.edit"] = "new"
+		rec.Metadata["kafka.header.added"] = "a"
+	})
+	is.Equal(len(got), 1)
+	is.Equal(got[0].Headers, []kgo.RecordHeader{
+		{Key: "r", Value: []byte("1")},
+		{Key: "keep", Value: []byte{0xff, 0x00}},
+		{Key: "r", Value: []byte("2")},
+		{Key: "edit", Value: []byte("new")},
+		{Key: "added", Value: []byte("a")},
+	})
+}
+
+// TestDestination_Integration_HeadersNonMirrorRemoval: removing kafka.header.*
+// entries removes the headers, in the default output (binary ones included) and
+// with emitMirrorMetadata on (a key the source left out of the entries is not
+// removed by its absence).
+func TestDestination_Integration_HeadersNonMirrorRemoval(t *testing.T) {
+	in := []kgo.RecordHeader{
+		{Key: "secret", Value: []byte("s")},
+		{Key: "bin", Value: []byte{0xff, 0x00}},
+		{Key: "keep", Value: []byte("k")},
+	}
+	for name, tc := range map[string]struct {
+		src    map[string]string
+		edit   func(*opencdc.Record)
+		expect []kgo.RecordHeader
+	}{
+		"default: delete one": {
+			nil,
+			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.secret") },
+			in[1:],
+		},
+		"default: delete every entry": {
+			nil,
+			func(r *opencdc.Record) {
+				for k := range r.Metadata {
+					if strings.HasPrefix(k, "kafka.header.") {
+						delete(r.Metadata, k)
+					}
+				}
+			},
+			nil,
+		},
+		"mirror: delete secret": {
+			map[string]string{"emitMirrorMetadata": "true"},
+			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.secret") },
+			in[1:],
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			got := copyNonMirror(t, tc.src, []*kgo.Record{{Key: []byte("k"), Value: []byte("v"), Headers: in}}, tc.edit)
+			is.Equal(len(got), 1)
+			is.Equal(len(got[0].Headers), len(tc.expect))
+			if len(tc.expect) > 0 {
+				is.Equal(got[0].Headers, tc.expect)
+			}
+		})
+	}
+}
+
+// TestDestination_Integration_HeadersNonMirrorListRewrite: a processor that
+// rewrites kafka.headers and leaves the entries wins (the list was the only
+// view that changed). A processor that changes both fails the record.
+func TestDestination_Integration_HeadersNonMirrorListRewrite(t *testing.T) {
+	is := is.New(t)
+	in := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}}
+	rewritten := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "a", Value: []byte("9")}}
+	got := copyNonMirror(t, nil, []*kgo.Record{{Key: []byte("k"), Value: []byte("v"), Headers: in}},
+		func(r *opencdc.Record) { r.Metadata["kafka.headers"] = mirror.EncodeHeaders(rewritten) })
+	is.Equal(len(got), 1)
+	is.Equal(got[0].Headers, rewritten)
 }

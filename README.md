@@ -35,7 +35,20 @@ position.
 
 Each Kafka header is emitted as a metadata entry `kafka.header.<key>` holding
 the header value. Metadata is a string map, so a key that repeats in one
-record keeps its last value.
+record keeps its last value there, and a null value is an empty one.
+
+`kafka.headers` is the source of truth for a record's headers. The source
+always emits it when the record has headers: the full ordered list as JSON
+(`[{"k":<base64 key>,"v":<base64 value or null>}, ...]`), with repeated keys as
+separate elements, binary keys and values, and null kept apart from empty.
+The `kafka.header.<key>` entries are a last-value-wins view kept for existing
+processors. With every record that has headers the source also emits
+`kafka.headers.marker`, a JSON value holding a digest of `kafka.headers`, a
+digest of the `kafka.header.<key>` entries as emitted, and the keys it left
+out of the entries (see below). The Kafka destination uses it to tell which
+of the two a processor changed (see the destination's Headers section). The
+marker, the list and the entries together add roughly 2.4 to 2.7 times the
+size of short headers to each record's metadata.
 
 A header whose key or value is not valid UTF-8 is emitted unchanged, but a
 record carrying it cannot be marshalled as an OpenCDC protobuf record: it
