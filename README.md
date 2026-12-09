@@ -348,6 +348,21 @@ an embedded Conduit does not expose them; the same names are log fields
 there. Every error code, its cause and its fix are in
 `docs/operations/kafka-mirror.md` in the connector repository.
 
+## Compatible systems
+
+A broker is listed as compatible only when a CI job runs this connector's
+integration suite and the SDK acceptance suite v2 against it. The jobs are in
+`.github/workflows/test.yml` and `compat.yml`, with images pinned by digest.
+Nothing here is claimed from a vendor's documentation.
+
+| System | Version tested | Result | Caveats |
+| --- | --- | --- | --- |
+| Apache Kafka (`apache/kafka-native`) | 4.0.0 | Pass (`test-kafka`, every PR) | The reference. |
+| Redpanda | v25.1.5 | Pass (`test-redpanda`, every PR; the kill -9 test in `chaos.yml`) | See the Redpanda section for the timestamp bounds it does not enforce. |
+| Redpanda | v26.2.2 (current) | Pass (`compat (redpanda v26.2.2)`: integration tests and acceptance suite v2) | Not run under the kill -9 chaos test. |
+| WarpStream | agent v863, `warpstream local` | **Fails, not supported** ([#378](https://github.com/ConduitIO/conduit-connector-kafka/issues/378)) | The broker does not return `max.message.bytes`, so mirror mode refuses it with `KAFKA_TOPIC_CONFIG_UNREADABLE`; it fails a whole produce request for one oversize record; one acceptance case times out. Not in CI. |
+| Amazon MSK, Azure Event Hubs | | Untested, needs account | Not claimed. They need a cloud account, which CI does not have. |
+
 ## Redpanda
 
 The kafka connector is the Redpanda profile: the retired labs `redpanda`

@@ -1,0 +1,44 @@
+name: compat
+
+# "Works with X" is claimed only for what a job here runs against X. README,
+# "Compatible systems", lists exactly these jobs. test.yml runs Apache Kafka and
+# the Redpanda release the connector was certified on; this runs the current
+# Redpanda. Update a digest and the README row together.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    paths:
+      - 'test/compose-redpanda.yaml'
+      - '.github/workflows/compat.yml'
+      - 'Makefile'
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  redpanda-current:
+    name: compat (redpanda v26.2.2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Test with Redpanda v26.2.2
+        env:
+          REDPANDA_IMAGE: docker.redpanda.com/redpandadata/redpanda:v26.2.2@sha256:468bd13a9f2bd24794cb7fddc867c767fb1008b9a07b297b89fde48c564d7d96
+        run: make test-redpanda GOTEST_FLAGS="-v -count=1" ACCEPTANCE_REPORT_DIR="$RUNNER_TEMP"
+
+      # The acceptance suite v2 report is the certification evidence. A
+      # missing, unfinished, incomplete or failing report fails the job.
+      - name: Check acceptance suite v2 report
+        if: ${{ !cancelled() }}
+        run: scripts/check-acceptance-report.sh "$RUNNER_TEMP/acceptance-report-redpanda.json"
