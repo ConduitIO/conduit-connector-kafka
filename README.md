@@ -95,29 +95,34 @@ info on configuring the output format.
 ### Headers
 
 Outside mirror mode the destination writes the record's Kafka headers. It
-reads only the `kafka.header.<name>` metadata entries and `kafka.headers`;
-`opencdc.*`, `conduit.*` and every other metadata key are never written as a
-header.
+reads only the `kafka.header.<name>` metadata entries, `kafka.headers` and
+the `kafka.headers.paired` marker; `opencdc.*`, `conduit.*` and every other
+metadata key are never written as a header.
 
-- With the source's default output (`kafka.header.<name>` only) it writes one
-  header per entry, ordered by name. The value is the entry's bytes verbatim,
-  binary included, and an empty entry is an empty value. The source keeps only
-  the last value of a repeated key and cannot tell a null value from an empty
-  one, so those two cannot be restored from these entries.
-- When `kafka.headers` is present (the source's `emitMirrorMetadata` is on),
-  it is the exact list: order, repeated keys, binary keys and values, and null
-  against empty values arrive unchanged. The `kafka.header.<name>` entries must
-  then agree with it (the last value of each key; the source omits an entry
-  whose key or value is not valid UTF-8). A processor that edits or removes
-  only one of the two makes the record fail with `KAFKA_HEADERS_CONFLICT`.
-  A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID`.
+- Without `kafka.headers` (a record from another producer) it writes one
+  header per `kafka.header.<name>` entry, ordered by name. The value is the
+  entry's bytes verbatim, binary included, and an empty entry is an empty
+  value. Repeated keys and null values cannot be restored from these
+  entries.
+- With `kafka.headers` (the Kafka source emits it) the list is the source of
+  truth: order, repeated keys, binary keys and values, and null against
+  empty values arrive unchanged. The `kafka.header.<name>` entries are the
+  edit surface for processors and are reconciled with the list. An entry
+  equal to the last value of its key leaves the key as the list has it. A
+  different entry replaces all values of that key with the one value, at the
+  position of the key's first occurrence. An entry for a key not in the
+  list is appended. When the record carries `kafka.headers.paired` (the
+  source emitted an entry for every header), a key of the list with no entry
+  is a removed header and is dropped; a key or value that is not valid UTF-8
+  is never treated as removed. A malformed `kafka.headers` fails the record
+  with `KAFKA_HEADERS_INVALID`.
 
-A header is written or the record fails; none is dropped silently. To send
-records without headers, remove the `kafka.header.*` (and `kafka.headers`)
-entries with a processor. Before this change the destination dropped all
-headers outside mirror mode
-([#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)):
-consumers of the destination topic now see them.
+A header is written, edited or removed by the user, never dropped
+silently. To send records without headers, remove the `kafka.header.*`
+entries with a processor. Before
+[#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)
+the destination dropped all headers outside mirror mode: consumers of the
+destination topic now see them.
 
 ### Batching
 
@@ -749,7 +754,7 @@ pipelines:
           # value of the `opencdc.collection` metadata field.
           # Type: string
           # Required: no
-          topic: "{{ index .Metadata \"opencdc.collection\" }}"
+          topic: "{{ index .Metadata "opencdc.collection" }}"
           # TopicConfigRefreshInterval is how often the cached destination topic
           # configuration is read again in mirror mode. Minimum 10s. A
           # configuration change (an operator lowers retention.ms) is picked up

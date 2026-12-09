@@ -27,95 +27,113 @@ import (
 
 // recordHeaders builds the Kafka headers of a record outside mirror mode.
 //
-// Only the `kafka.header.` metadata prefix and `kafka.headers` are read.
-// Conduit-internal metadata (opencdc.*, conduit.*) and every other metadata key
-// are never written as a header.
+// Only the `kafka.header.` metadata prefix, `kafka.headers` and the
+// `kafka.headers.paired` marker are read. Conduit-internal metadata (opencdc.*,
+// conduit.*) and every other metadata key are never written as a header.
 //
 // There are two encodings, the two the source emits:
 //
-//   - kafka.headers (the source's emitMirrorMetadata option): the exact header
-//     list. Order, repeated keys, binary keys and values and a null value
-//     (nil) against an empty one all round-trip exactly. When it is present
-//     the kafka.header.<k> entries are not a second source of truth, they must
-//     agree with it (see checkLegacyAgrees), otherwise the record fails.
-//   - kafka.header.<k> only (the source default): one entry per key. The
-//     source keeps the last value of a repeated key and cannot tell a null
-//     value from an empty one, so that is all the destination can write: one
-//     header per key, ordered by key, each value the entry's bytes verbatim
-//     (binary included), an empty entry as an empty non-nil value.
+//   - kafka.headers: the exact header list. Order, repeated keys, binary keys
+//     and values and a null value (nil) against an empty one all round-trip
+//     exactly.
+//   - kafka.header.<k>: one entry per key. The source keeps the last value of
+//     a repeated key and cannot tell a null value from an empty one.
 //
-// A header that cannot be represented fails the record with a coded error. It
-// is never dropped.
+// Without kafka.headers (a record from another producer) the entries are all
+// there is: one header per entry, ordered by key, each value the entry's bytes
+// verbatim (binary included), an empty entry an empty non-nil value.
 //
-// Invariant 6: headers are data. They are written unchanged or the record
-// fails; there is no path that drops or rewrites one silently.
+// With both, the list is the source of truth and the entries are the edit
+// surface for processors, reconciled by reconcileHeaders. Every combination
+// has one result, so the only failure is a malformed list
+// (ErrCodeHeadersInvalid). A header is written, replaced by an edit or removed
+// by the user; it is never dropped by accident.
+//
+// Invariant 6: headers are data. There is no path that drops or rewrites one
+// the user did not edit.
 func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
-	if s, ok := r.Metadata[mirror.Headers]; ok {
-		exact, err := mirror.DecodeHeaders(s)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v; fix or remove the %s metadata entry",
-				ErrCodeHeadersInvalid, err, mirror.Headers)
+	var entries map[string]string
+	for k, v := range r.Metadata {
+		if strings.HasPrefix(k, mirror.HeaderPrefix) {
+			if entries == nil {
+				entries = make(map[string]string)
+			}
+			entries[strings.TrimPrefix(k, mirror.HeaderPrefix)] = v
 		}
-		if err := checkLegacyAgrees(r.Metadata, exact); err != nil {
-			return nil, err
-		}
-		return exact, nil
 	}
 
-	var keys []string
-	for k := range r.Metadata {
-		if strings.HasPrefix(k, mirror.HeaderPrefix) {
+	s, ok := r.Metadata[mirror.Headers]
+	if !ok {
+		return entryHeaders(entries, nil), nil
+	}
+	list, err := mirror.DecodeHeaders(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v; fix or remove the %s metadata entry",
+			ErrCodeHeadersInvalid, err, mirror.Headers)
+	}
+	_, paired := r.Metadata[mirror.HeadersPaired]
+	return reconcileHeaders(list, entries, paired), nil
+}
+
+// entryHeaders returns one header per entry, ordered by key, skipping the keys
+// in skip.
+func entryHeaders(entries map[string]string, skip map[string]bool) []kgo.RecordHeader {
+	keys := make([]string, 0, len(entries))
+	for k := range entries {
+		if !skip[k] {
 			keys = append(keys, k)
 		}
 	}
 	if len(keys) == 0 {
-		return nil, nil
+		return nil
 	}
 	sort.Strings(keys)
 	out := make([]kgo.RecordHeader, len(keys))
 	for i, k := range keys {
-		out[i] = kgo.RecordHeader{
-			Key:   strings.TrimPrefix(k, mirror.HeaderPrefix),
-			Value: []byte(r.Metadata[k]),
-		}
+		out[i] = kgo.RecordHeader{Key: k, Value: []byte(entries[k])}
 	}
-	return out, nil
+	return out
 }
 
-// checkLegacyAgrees fails a record whose kafka.header.<k> entries disagree
-// with its kafka.headers. A processor that edits or removes a kafka.header.<k>
-// entry means the header to change, but kafka.headers would still be written
-// and the edit would be lost, or a header the user removed would be written
-// anyway. The destination cannot tell which of the two is intended, so it
-// stops.
+// reconcileHeaders merges the exact list with the per-key entries a processor
+// may have edited:
 //
-// The legacy view of a header list is the last value of each key, and the
-// source omits an entry whose key or value is not valid UTF-8 (the raw bytes
-// stay in kafka.headers), so an absent entry agrees only in that case.
-func checkLegacyAgrees(metadata opencdc.Metadata, exact []kgo.RecordHeader) error {
-	last := make(map[string][]byte, len(exact))
-	for _, h := range exact {
+//   - an entry equal to the last value of its key in the list is unchanged:
+//     the list's elements for that key are kept, repeats and all;
+//   - an entry that differs from it was edited: that one value is written for
+//     the key, at the position of the key's first element;
+//   - an entry whose key is not in the list was added: it is appended, ordered
+//     by key;
+//   - a key of the list with no entry was removed, but only when paired is set,
+//     because only then did the producer emit an entry for every key. The
+//     source omits the entry of a key or value that is not valid UTF-8 (with
+//     emitMirrorMetadata on), so that absence is never a removal.
+func reconcileHeaders(list []kgo.RecordHeader, entries map[string]string, paired bool) []kgo.RecordHeader {
+	last := make(map[string][]byte, len(list))
+	for _, h := range list {
 		last[h.Key] = h.Value
 	}
-	for k, v := range metadata {
-		if !strings.HasPrefix(k, mirror.HeaderPrefix) {
-			continue
-		}
-		name := strings.TrimPrefix(k, mirror.HeaderPrefix)
-		want, ok := last[name]
-		if !ok || string(want) != v {
-			return fmt.Errorf("%w: %s does not match %s; edit both or remove %s",
-				ErrCodeHeadersConflict, k, mirror.Headers, mirror.Headers)
-		}
-	}
-	for name, v := range last {
-		if !utf8.ValidString(name) || !utf8.ValidString(string(v)) {
-			continue // the source omits these from the legacy entries
-		}
-		if _, ok := metadata[mirror.HeaderPrefix+name]; !ok {
-			return fmt.Errorf("%w: %s%s is missing but %s carries it; edit both or remove %s",
-				ErrCodeHeadersConflict, mirror.HeaderPrefix, name, mirror.Headers, mirror.Headers)
+
+	out := make([]kgo.RecordHeader, 0, len(list)+len(entries))
+	edited := make(map[string]bool)
+	for _, h := range list {
+		entry, hasEntry := entries[h.Key]
+		switch {
+		case !hasEntry:
+			if paired && utf8.ValidString(h.Key) && utf8.ValidString(string(last[h.Key])) {
+				continue // removed by the user
+			}
+			out = append(out, h)
+		case entry == string(last[h.Key]):
+			out = append(out, h)
+		case !edited[h.Key]:
+			edited[h.Key] = true
+			out = append(out, kgo.RecordHeader{Key: h.Key, Value: []byte(entry)})
 		}
 	}
-	return nil
+	inList := make(map[string]bool, len(last))
+	for k := range last {
+		inList[k] = true
+	}
+	return append(out, entryHeaders(entries, inList)...)
 }

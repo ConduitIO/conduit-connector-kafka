@@ -44,9 +44,6 @@ var (
 	ErrCodeDestinationTopicRecreated = errors.New("KAFKA_DESTINATION_TOPIC_RECREATED")
 	ErrCodeHeadersInvalid            = errors.New("KAFKA_HEADERS_INVALID")
 	ErrCodeHeadersMissing            = errors.New("KAFKA_HEADERS_MISSING")
-	// ErrCodeHeadersConflict is returned outside mirror mode when the
-	// kafka.header.<k> entries of a record disagree with its kafka.headers.
-	ErrCodeHeadersConflict           = errors.New("KAFKA_HEADERS_CONFLICT")
 	ErrCodeTimestampInvalid          = errors.New("KAFKA_TIMESTAMP_INVALID")
 	ErrCodeMirrorPayloadNotRaw       = errors.New("KAFKA_MIRROR_PAYLOAD_NOT_RAW")
 	ErrCodeMirrorValueConflict       = errors.New("KAFKA_MIRROR_VALUE_CONFLICT")

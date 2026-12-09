@@ -43,6 +43,14 @@ const (
 	KeyNull       = "kafka.key.null"
 	ValueNull     = "kafka.value.null"
 
+	// HeadersPaired marks a record whose source emitted both kafka.headers and
+	// the kafka.header.<key> entries for every header (all, except the entries
+	// of a key or value that is not valid UTF-8, which the source omits when
+	// emitMirrorMetadata is on). A non-mirror destination then reads a missing
+	// kafka.header.<key> entry as a header a processor removed. Its value is
+	// "true". It does not start with HeaderPrefix, so it is never a header.
+	HeadersPaired = "kafka.headers.paired"
+
 	// HeaderPrefix is the prefix of the lossy kafka.header.<key> metadata
 	// entries, which the destination reads only under allowLossyHeaders.
 	HeaderPrefix = "kafka.header."
