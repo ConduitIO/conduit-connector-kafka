@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-kafka/mirror"
 	"github.com/conduitio/conduit-connector-kafka/source"
 	"github.com/conduitio/conduit-connector-kafka/test"
 	"github.com/google/go-cmp/cmp"
@@ -73,6 +74,7 @@ func TestSource_Read(t *testing.T) {
 			opencdc.MetadataCreatedAt:  strconv.FormatInt(rec.Timestamp.UnixNano(), 10),
 			"kafka.header.header-a":    "value-a",
 			"kafka.header.header-b":    string([]byte{0, 1, 2}),
+			"kafka.headers":            mirror.EncodeHeaders(rec.Headers),
 		},
 		Key: opencdc.RawData(rec.Key),
 		Payload: opencdc.Change{
@@ -92,5 +94,69 @@ func TestSource_Read(t *testing.T) {
 	is.NoErr(err)
 	is.True(got.Metadata[opencdc.MetadataReadAt] != "")
 	want.Metadata[opencdc.MetadataReadAt] = got.Metadata[opencdc.MetadataReadAt]
+	want.Metadata["kafka.headers.marker"] = mirror.EncodeHeadersMarker(want.Metadata, rec.Headers)
 	is.Equal(cmp.Diff(want, got, cmpopts.IgnoreUnexported(opencdc.Record{})), "")
+}
+
+// TestSource_BuildRecord_EmitsFullHeaders is the regression test for #382: the
+// default output kept one kafka.header.<name> entry per key, so a repeated key
+// collapsed to its last value and a null value became an empty one.
+// kafka.headers must carry the full ordered list; the legacy entries stay the
+// last-value view.
+func TestSource_BuildRecord_EmitsFullHeaders(t *testing.T) {
+	is := is.New(t)
+	headers := []kgo.RecordHeader{
+		{Key: "r", Value: []byte("1")},
+		{Key: "bin", Value: []byte{0xff, 0xfe, 0x00}},
+		{Key: "r", Value: []byte("2")},
+		{Key: "empty", Value: []byte{}},
+		{Key: "null", Value: nil},
+	}
+	rec := test.GenerateFranzRecords(0, 0, "foo")[0]
+	rec.Headers = headers
+
+	s := &Source{config: test.ParseConfigMap[source.Config](t, test.SourceConfigMap(t, false, false))}
+	got := s.buildRecord(context.Background(), (*source.Record)(rec))
+
+	decoded, err := mirror.DecodeHeaders(got.Metadata["kafka.headers"])
+	is.NoErr(err)
+	is.Equal(decoded, headers)
+	st, err := mirror.DecodeHeadersMarker(got.Metadata["kafka.headers.marker"])
+	is.NoErr(err)
+	is.Equal(st.List, mirror.ListDigest(got.Metadata["kafka.headers"]))
+	is.Equal(st.Entries, mirror.EntriesDigest(got.Metadata))
+	is.Equal(len(st.Omitted), 0) // the default output keeps every entry, binary included
+	is.Equal(got.Metadata["kafka.header.r"], "2")
+	is.Equal(got.Metadata["kafka.header.bin"], string([]byte{0xff, 0xfe, 0x00}))
+
+	// No headers, no kafka.headers entry.
+	rec.Headers = nil
+	got = s.buildRecord(context.Background(), (*source.Record)(rec))
+	_, ok := got.Metadata["kafka.headers"]
+	is.True(!ok)
+}
+
+// TestSource_BuildRecord_MirrorMarker: with emitMirrorMetadata on the marker is
+// emitted too and lists the keys left out of the kafka.header.<key> entries.
+func TestSource_BuildRecord_MirrorMarker(t *testing.T) {
+	is := is.New(t)
+	rec := test.GenerateFranzRecords(0, 0, "foo")[0]
+	rec.Headers = []kgo.RecordHeader{
+		{Key: "text", Value: []byte("t")},
+		{Key: "bin", Value: []byte{0xff, 0xfe}},
+	}
+	consumer := source.NewMockConsumer(gomock.NewController(t))
+	consumer.EXPECT().PartitionCount(gomock.Any(), rec.Topic).Return(int32(1), nil).AnyTimes()
+	cfgMap := test.SourceConfigMap(t, false, false)
+	cfgMap["emitMirrorMetadata"] = "true"
+	s := &Source{consumer: consumer, config: test.ParseConfigMap[source.Config](t, cfgMap)}
+	got := s.buildRecord(context.Background(), (*source.Record)(rec))
+
+	_, hasBin := got.Metadata["kafka.header.bin"]
+	is.True(!hasBin)
+	st, err := mirror.DecodeHeadersMarker(got.Metadata["kafka.headers.marker"])
+	is.NoErr(err)
+	is.Equal(st.List, mirror.ListDigest(got.Metadata["kafka.headers"]))
+	is.Equal(st.Entries, mirror.EntriesDigest(got.Metadata))
+	is.Equal(st.Omitted, map[string]bool{"bin": true})
 }
