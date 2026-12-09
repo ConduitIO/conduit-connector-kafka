@@ -92,6 +92,33 @@ connector SDK:
 See [this article](https://conduitdata.io/docs/using/connectors/configuration-parameters/output-format) for more
 info on configuring the output format.
 
+### Headers
+
+Outside mirror mode the destination writes the record's Kafka headers. It
+reads only the `kafka.header.<name>` metadata entries and `kafka.headers`;
+`opencdc.*`, `conduit.*` and every other metadata key are never written as a
+header.
+
+- With the source's default output (`kafka.header.<name>` only) it writes one
+  header per entry, ordered by name. The value is the entry's bytes verbatim,
+  binary included, and an empty entry is an empty value. The source keeps only
+  the last value of a repeated key and cannot tell a null value from an empty
+  one, so those two cannot be restored from these entries.
+- When `kafka.headers` is present (the source's `emitMirrorMetadata` is on),
+  it is the exact list: order, repeated keys, binary keys and values, and null
+  against empty values arrive unchanged. The `kafka.header.<name>` entries must
+  then agree with it (the last value of each key; the source omits an entry
+  whose key or value is not valid UTF-8). A processor that edits or removes
+  only one of the two makes the record fail with `KAFKA_HEADERS_CONFLICT`.
+  A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID`.
+
+A header is written or the record fails; none is dropped silently. To send
+records without headers, remove the `kafka.header.*` (and `kafka.headers`)
+entries with a processor. Before this change the destination dropped all
+headers outside mirror mode
+([#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)):
+consumers of the destination topic now see them.
+
 ### Batching
 
 Batching can also be configured using connector SDK provided options:

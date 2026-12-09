@@ -536,10 +536,18 @@ func (p *FranzProducer) prepareRecord(ctx context.Context, r opencdc.Record) (*k
 			return nil, fmt.Errorf("could not get topic: %w", err)
 		}
 	}
+	// Invariant 6: the record's headers are written or the record fails; they
+	// are never dropped on the way to Kafka.
+	// guard: headers-written-outside-mirror tests=^TestRecordHeaders_|^TestPrepareRecord_WritesHeaders$
+	headers, err := recordHeaders(r)
+	if err != nil {
+		return nil, err
+	}
 	return &kgo.Record{
-		Key:   encodedKey,
-		Value: r.Bytes(),
-		Topic: topic,
+		Key:     encodedKey,
+		Value:   r.Bytes(),
+		Topic:   topic,
+		Headers: headers,
 	}, nil
 }
 
