@@ -95,7 +95,7 @@ var allErrCodes = []error{
 	ErrCodeMirrorAcks, ErrCodeDeliveryTimeoutWithTS, ErrCodeMirrorFormatSet, ErrCodeProduceTimeoutOutOfRange,
 	ErrCodeAllowUncheckedNeedsMirror, ErrCodeRefreshIntervalOutOfRange, ErrCodeMirrorRecoveryUnbounded, ErrCodeMirrorRecreationUnverifiable, ErrCodeAllowUnverifiableNeedsMirror,
 	ErrCodePartitionInvalid, ErrCodePartitionOutOfRange, ErrCodePartitionCountMismatch, ErrCodeDestinationTopicMissing, ErrCodeDestinationTopicRecreated,
-	ErrCodeHeadersInvalid, ErrCodeHeadersMissing, ErrCodeTimestampInvalid, ErrCodeMirrorPayloadNotRaw,
+	ErrCodeHeadersInvalid, ErrCodeHeadersMissing, ErrCodeHeadersConflict, ErrCodeHeadersMarkerInvalid, ErrCodeTimestampInvalid, ErrCodeMirrorPayloadNotRaw,
 	ErrCodeMirrorValueConflict, ErrCodeMirrorValueNullnessUnknwn, ErrCodeMirrorKeyConflict,
 	ErrCodeMirrorKeyNullnessUnknown, ErrCodeProduceTimeout, ErrCodeTopicConfigUnreadable,
 	ErrCodeTimestampTypeLogAppend, ErrCodeTimestampOutOfRange, ErrCodeTimestampOlderThanRetention,

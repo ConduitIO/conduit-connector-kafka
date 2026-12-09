@@ -27,8 +27,8 @@ import (
 
 // recordHeaders builds the Kafka headers of a record outside mirror mode.
 //
-// Only the `kafka.header.` metadata prefix, `kafka.headers` and the
-// `kafka.headers.paired` marker are read. Conduit-internal metadata (opencdc.*,
+// Only the `kafka.header.` metadata prefix, `kafka.headers` and
+// `kafka.headers.marker` are read. Conduit-internal metadata (opencdc.*,
 // conduit.*) and every other metadata key are never written as a header.
 //
 // There are two encodings, the two the source emits:
@@ -43,14 +43,26 @@ import (
 // there is: one header per entry, ordered by key, each value the entry's bytes
 // verbatim (binary included), an empty entry an empty non-nil value.
 //
-// With both, the list is the source of truth and the entries are the edit
-// surface for processors, reconciled by reconcileHeaders. Every combination
-// has one result, so the only failure is a malformed list
-// (ErrCodeHeadersInvalid). A header is written, replaced by an edit or removed
-// by the user; it is never dropped by accident.
+// With kafka.headers the source also emitted kafka.headers.marker: a digest of
+// each view as emitted and the keys it left out of the entries. The
+// destination compares the digests with what it received, so it never guesses
+// which view a processor meant:
+//
+//   - neither changed: the list is written;
+//   - only the entries changed: the edit, add or remove is applied to the list
+//     (reconcileHeaders);
+//   - only the list changed: the list is written;
+//   - both changed, a marker that does not match this record, or a missing
+//     list: ErrCodeHeadersConflict.
+//
+// A kafka.headers without a marker (written by a source that predates it) has
+// no digest to compare, so the entries must agree with it, as far as the
+// source emits them (see checkEntriesAgree), or the record fails with
+// ErrCodeHeadersConflict. A malformed list is ErrCodeHeadersInvalid and a
+// malformed marker ErrCodeHeadersMarkerInvalid.
 //
 // Invariant 6: headers are data. There is no path that drops or rewrites one
-// the user did not edit.
+// the user did not edit, and none that guesses between two edits.
 func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 	var entries map[string]string
 	for k, v := range r.Metadata {
@@ -62,17 +74,78 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 		}
 	}
 
-	s, ok := r.Metadata[mirror.Headers]
-	if !ok {
+	markerValue, hasMarker := r.Metadata[mirror.HeadersMarker]
+	listValue, hasList := r.Metadata[mirror.Headers]
+
+	var state mirror.HeadersState
+	if hasMarker {
+		var err error
+		state, err = mirror.DecodeHeadersMarker(markerValue)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v; fix or remove the %s metadata entry",
+				ErrCodeHeadersMarkerInvalid, err, mirror.HeadersMarker)
+		}
+		if !hasList {
+			return nil, fmt.Errorf("%w: %s is gone but %s says the source emitted it; remove %s too to send no headers from it",
+				ErrCodeHeadersConflict, mirror.Headers, mirror.HeadersMarker, mirror.HeadersMarker)
+		}
+	}
+	if !hasList {
 		return entryHeaders(entries, nil), nil
 	}
-	list, err := mirror.DecodeHeaders(s)
+
+	list, err := mirror.DecodeHeaders(listValue)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v; fix or remove the %s metadata entry",
 			ErrCodeHeadersInvalid, err, mirror.Headers)
 	}
-	_, paired := r.Metadata[mirror.HeadersPaired]
-	return reconcileHeaders(list, entries, paired), nil
+	if !hasMarker {
+		if err := checkEntriesAgree(entries, list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+
+	listChanged := mirror.ListDigest(listValue) != state.List
+	entriesChanged := mirror.EntriesDigest(r.Metadata) != state.Entries
+	switch {
+	case listChanged && entriesChanged:
+		return nil, fmt.Errorf("%w: both %s and the %s<key> entries changed since the source emitted them; "+
+			"change one of them, or remove %s to write what is there",
+			ErrCodeHeadersConflict, mirror.Headers, mirror.HeaderPrefix, mirror.HeadersMarker)
+	case entriesChanged:
+		return reconcileHeaders(list, entries, state.Omitted), nil
+	default:
+		return list, nil
+	}
+}
+
+// checkEntriesAgree fails a record whose kafka.header.<k> entries disagree
+// with its kafka.headers when there is no marker to say which of them changed.
+// The last value of each key is the entry the source emits; an absent entry
+// agrees only for a key or value that is not valid UTF-8, which the source
+// omits with emitMirrorMetadata on.
+func checkEntriesAgree(entries map[string]string, list []kgo.RecordHeader) error {
+	last := make(map[string][]byte, len(list))
+	for _, h := range list {
+		last[h.Key] = h.Value
+	}
+	for k, v := range entries {
+		if want, ok := last[k]; !ok || string(want) != v {
+			return fmt.Errorf("%w: %s%s does not match %s and there is no %s to say which changed; edit both or remove %s",
+				ErrCodeHeadersConflict, mirror.HeaderPrefix, k, mirror.Headers, mirror.HeadersMarker, mirror.Headers)
+		}
+	}
+	for k, v := range last {
+		if !utf8.ValidString(k) || !utf8.ValidString(string(v)) {
+			continue
+		}
+		if _, ok := entries[k]; !ok {
+			return fmt.Errorf("%w: %s%s is missing but %s carries it and there is no %s to say which changed; edit both or remove %s",
+				ErrCodeHeadersConflict, mirror.HeaderPrefix, k, mirror.Headers, mirror.HeadersMarker, mirror.Headers)
+		}
+	}
+	return nil
 }
 
 // entryHeaders returns one header per entry, ordered by key, skipping the keys
@@ -104,11 +177,9 @@ func entryHeaders(entries map[string]string, skip map[string]bool) []kgo.RecordH
 //     the key, at the position of the key's first element;
 //   - an entry whose key is not in the list was added: it is appended, ordered
 //     by key;
-//   - a key of the list with no entry was removed, but only when paired is set,
-//     because only then did the producer emit an entry for every key. The
-//     source omits the entry of a key or value that is not valid UTF-8 (with
-//     emitMirrorMetadata on), so that absence is never a removal.
-func reconcileHeaders(list []kgo.RecordHeader, entries map[string]string, paired bool) []kgo.RecordHeader {
+//   - a key of the list with no entry was removed, unless the source never
+//     emitted an entry for it (omitted): that absence says nothing.
+func reconcileHeaders(list []kgo.RecordHeader, entries map[string]string, omitted map[string]bool) []kgo.RecordHeader {
 	last := make(map[string][]byte, len(list))
 	for _, h := range list {
 		last[h.Key] = h.Value
@@ -120,7 +191,7 @@ func reconcileHeaders(list []kgo.RecordHeader, entries map[string]string, paired
 		entry, hasEntry := entries[h.Key]
 		switch {
 		case !hasEntry:
-			if paired && utf8.ValidString(h.Key) && utf8.ValidString(string(last[h.Key])) {
+			if !omitted[h.Key] {
 				continue // removed by the user
 			}
 			out = append(out, h)
@@ -135,5 +206,9 @@ func reconcileHeaders(list []kgo.RecordHeader, entries map[string]string, paired
 	for k := range last {
 		inList[k] = true
 	}
-	return append(out, entryHeaders(entries, inList)...)
+	out = append(out, entryHeaders(entries, inList)...)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
