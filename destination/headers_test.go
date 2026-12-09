@@ -16,12 +16,14 @@ package destination
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/conduitio/conduit-connector-kafka/mirror"
+	"github.com/goccy/go-json"
 	"github.com/matryer/is"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -257,4 +259,44 @@ func TestRecordHeaders_NoMarker(t *testing.T) {
 			is.Equal(got, tc.want)
 		})
 	}
+}
+
+// v1Marker builds a version 1 marker (no "b64"), as #383 emitted it.
+func v1Marker(md opencdc.Metadata, headers []kgo.RecordHeader, omitted ...string) string {
+	enc := make([]string, len(omitted))
+	for i, k := range omitted {
+		enc[i] = base64.StdEncoding.EncodeToString([]byte(k))
+	}
+	b, _ := json.Marshal(map[string]any{
+		"v": 1, "list": mirror.ListDigest(md[mirror.Headers]), "entries": mirror.EntriesDigest(md), "omitted": enc,
+	})
+	return string(b)
+}
+
+// TestRecordHeaders_MarkerV1 keeps the version 1 semantics: a key the marker
+// lists as omitted has no entry, its absence says nothing, and every other
+// entry is the raw value.
+func TestRecordHeaders_MarkerV1(t *testing.T) {
+	is := is.New(t)
+	list := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}, {Key: "b", Value: []byte("2")}}
+	md := opencdc.Metadata{mirror.Headers: mirror.EncodeHeaders(list), "kafka.header.a": "1", "kafka.header.b": "2"}
+	md[mirror.HeadersMarker] = v1Marker(md, list, "bin")
+
+	got, err := recordHeaders(hdrRecord(md))
+	is.NoErr(err)
+	is.Equal(got, list)
+
+	delete(md, "kafka.header.a")
+	got, err = recordHeaders(hdrRecord(md))
+	is.NoErr(err)
+	is.Equal(got, []kgo.RecordHeader{{Key: "bin", Value: []byte{0xff}}, {Key: "b", Value: []byte("2")}})
+}
+
+func TestRecordHeaders_InvalidBase64InListedKeyFails(t *testing.T) {
+	is := is.New(t)
+	md := emitted(testList, true)
+	md["kafka.header.bin"] = "not base64!"
+	got, err := recordHeaders(hdrRecord(md))
+	is.True(errors.Is(err, ErrCodeHeadersInvalid))
+	is.Equal(got, nil)
 }
