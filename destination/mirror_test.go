@@ -242,3 +242,34 @@ func TestBuildMirrorRecord_LossyHeaders(t *testing.T) {
 		{Key: "b", Value: []byte("2")},
 	})
 }
+
+// TestBuildMirrorRecord_LossyHeadersDecodeBase64Namespaces: under
+// allowLossyHeaders the base64 namespaces are decoded, never written as text.
+func TestBuildMirrorRecord_LossyHeadersDecodeBase64Namespaces(t *testing.T) {
+	is := is.New(t)
+	build := func(extra map[string]string) (*kgo.Record, error) {
+		md := validMirrorMetadata()
+		delete(md, mirror.Headers)
+		md["kafka.header.a"] = "1"
+		for k, v := range extra {
+			md[k] = v
+		}
+		return buildMirrorRecord(opencdc.Record{
+			Key: opencdc.RawData("k"), Payload: opencdc.Change{After: opencdc.RawData("v")}, Metadata: md,
+		}, true)
+	}
+
+	got, err := build(map[string]string{
+		mirror.HeaderB64Prefix + "bin":                         "//4AgA==",
+		mirror.HeaderKeyPrefix + mirror.EncodeEntryKey("\xff"): "AQ==",
+	})
+	is.NoErr(err)
+	is.Equal(got.Headers, []kgo.RecordHeader{
+		{Key: "a", Value: []byte("1")},
+		{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}},
+		{Key: "\xff", Value: []byte{1}},
+	})
+
+	_, err = build(map[string]string{mirror.HeaderB64Prefix + "bin": "not base64!"})
+	is.True(errors.Is(err, ErrCodeHeadersInvalid))
+}

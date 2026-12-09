@@ -80,26 +80,38 @@ func TestRecordHeaders_None(t *testing.T) {
 	is.Equal(len(got), 0)
 }
 
+// entryName returns the metadata key of a header's per-key entry and its value
+// the way the Kafka source emits it (emitMirrorMetadata puts a value or key
+// that is not valid UTF-8 in a base64 namespace; the default output keeps the
+// raw bytes under kafka.header.).
+func entryName(h kgo.RecordHeader, mirrorMode bool) (string, string) {
+	switch {
+	case mirrorMode && !utf8.ValidString(h.Key):
+		return mirror.HeaderKeyPrefix + mirror.EncodeEntryKey(h.Key), mirror.EncodeEntryValue(h.Value)
+	case mirrorMode && !utf8.Valid(h.Value):
+		return mirror.HeaderB64Prefix + h.Key, mirror.EncodeEntryValue(h.Value)
+	default:
+		return mirror.HeaderPrefix + h.Key, string(h.Value)
+	}
+}
+
 // emitted builds the metadata the Kafka source emits for headers: the list, the
-// per-key entries (with emitMirrorMetadata the source omits those whose key or
-// value is not valid UTF-8) and the marker.
+// per-key entries (last value of each key) and the marker.
 func emitted(headers []kgo.RecordHeader, mirrorMode bool) opencdc.Metadata {
 	md := opencdc.Metadata{mirror.Headers: mirror.EncodeHeaders(headers)}
-	var encoded []string
+	last := map[string]kgo.RecordHeader{}
 	for _, h := range headers {
-		switch {
-		case mirrorMode && !utf8.ValidString(h.Key):
-			// no entry
-		case mirrorMode && !utf8.Valid(h.Value):
-			md[mirror.HeaderPrefix+h.Key] = mirror.EncodeEntryValue(h.Value)
-			encoded = append(encoded, h.Key)
-		default:
-			md[mirror.HeaderPrefix+h.Key] = string(h.Value)
-		}
+		last[h.Key] = h
 	}
-	md[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(md, headers, encoded)
+	for _, h := range last {
+		k, v := entryName(h, mirrorMode)
+		md[k] = v
+	}
+	md[mirror.HeadersMarker] = mirror.EncodeHeadersMarker(md)
 	return md
 }
+
+var binKey = string([]byte{0xff, 0xfe})
 
 var testList = []kgo.RecordHeader{
 	{Key: "r", Value: []byte("1")},
@@ -108,6 +120,7 @@ var testList = []kgo.RecordHeader{
 	{Key: "bin", Value: []byte{0xff, 0xfe}},
 	{Key: "null", Value: nil},
 	{Key: "secret", Value: []byte("s")},
+	{Key: binKey, Value: []byte("kv")},
 }
 
 func without(list []kgo.RecordHeader, key string) []kgo.RecordHeader {
@@ -120,15 +133,35 @@ func without(list []kgo.RecordHeader, key string) []kgo.RecordHeader {
 	return out
 }
 
+// replaced returns list with every value of key replaced by value, at the key's
+// first position.
+func replaced(list []kgo.RecordHeader, key string, value []byte) []kgo.RecordHeader {
+	var out []kgo.RecordHeader
+	done := false
+	for _, h := range list {
+		switch {
+		case h.Key != key:
+			out = append(out, h)
+		case !done:
+			out = append(out, kgo.RecordHeader{Key: key, Value: value})
+			done = true
+		}
+	}
+	return out
+}
+
 // TestRecordHeaders_Marker covers every combination of changed and unchanged
-// views, in the default output and with emitMirrorMetadata on. A record in
-// which both views changed, or whose marker does not describe it, fails: the
-// destination never guesses.
+// views, in the default output and with emitMirrorMetadata on (binary values and
+// keys in the base64 namespaces). A record in which both views changed, or whose
+// marker does not describe it, fails: the destination never guesses.
 func TestRecordHeaders_Marker(t *testing.T) {
 	editedList := mirror.EncodeHeaders([]kgo.RecordHeader{{Key: "only", Value: []byte("list")}})
 	for _, mirrorMode := range []bool{false, true} {
 		mode := map[bool]string{false: "default", true: "mirror"}[mirrorMode]
-		for name, tc := range map[string]struct {
+		name := func(h kgo.RecordHeader) string { k, _ := entryName(h, mirrorMode); return k }
+		binEntry := name(kgo.RecordHeader{Key: "bin", Value: []byte{0xff}})
+		keyEntry := name(kgo.RecordHeader{Key: binKey})
+		for tname, tc := range map[string]struct {
 			edit    func(opencdc.Metadata)
 			want    []kgo.RecordHeader
 			wantErr error
@@ -138,10 +171,7 @@ func TestRecordHeaders_Marker(t *testing.T) {
 			},
 			"entry edited": {
 				func(m opencdc.Metadata) { m["kafka.header.r"] = "new" },
-				[]kgo.RecordHeader{
-					{Key: "r", Value: []byte("new")}, {Key: "x", Value: []byte("x1")},
-					{Key: "bin", Value: []byte{0xff, 0xfe}}, {Key: "null", Value: nil}, {Key: "secret", Value: []byte("s")},
-				}, nil,
+				replaced(testList, "r", []byte("new")), nil,
 			},
 			"entry added": {
 				func(m opencdc.Metadata) { m["kafka.header.zz"] = "z"; m["kafka.header.aa"] = "a" },
@@ -152,29 +182,42 @@ func TestRecordHeaders_Marker(t *testing.T) {
 				func(m opencdc.Metadata) { delete(m, "kafka.header.secret") },
 				without(testList, "secret"), nil,
 			},
-			"binary entry removed": {
-				func(m opencdc.Metadata) { delete(m, "kafka.header.bin") },
+			"binary value entry removed": {
+				func(m opencdc.Metadata) { delete(m, binEntry) },
 				without(testList, "bin"), nil,
 			},
-			"binary entry edited": {
-				func(m opencdc.Metadata) {
-					m["kafka.header.bin"] = map[bool]string{false: "text", true: mirror.EncodeEntryValue([]byte("text"))}[mirrorMode]
-				},
-				func() []kgo.RecordHeader {
-					out := without(testList, "bin")
-					return append(out[:3:3], append([]kgo.RecordHeader{{Key: "bin", Value: []byte("text")}}, out[3:]...)...)
-				}(), nil,
+			"binary key entry removed": {
+				func(m opencdc.Metadata) { delete(m, keyEntry) },
+				without(testList, binKey), nil,
 			},
-			"every entry removed removes every header the entries carry": {
+			"binary value entry edited": {
+				func(m opencdc.Metadata) {
+					m[binEntry] = map[bool]string{false: "text", true: mirror.EncodeEntryValue([]byte("text"))}[mirrorMode]
+				},
+				replaced(testList, "bin", []byte("text")), nil,
+			},
+			"binary key entry edited": {
+				func(m opencdc.Metadata) {
+					m[keyEntry] = map[bool]string{false: "kv2", true: mirror.EncodeEntryValue([]byte("kv2"))}[mirrorMode]
+				},
+				replaced(testList, binKey, []byte("kv2")), nil,
+			},
+			"binary entries added in the base64 namespaces": {
+				func(m opencdc.Metadata) {
+					m[mirror.HeaderB64Prefix+"addb"] = mirror.EncodeEntryValue([]byte{0xff, 0x00})
+					m[mirror.HeaderKeyPrefix+mirror.EncodeEntryKey("\xfe\xfd")] = mirror.EncodeEntryValue([]byte("v"))
+				},
+				append(append([]kgo.RecordHeader{}, testList...),
+					kgo.RecordHeader{Key: "addb", Value: []byte{0xff, 0x00}}, kgo.RecordHeader{Key: "\xfe\xfd", Value: []byte("v")}), nil,
+			},
+			"every entry removed removes every header": {
 				func(m opencdc.Metadata) {
 					for k := range m {
-						if len(k) > len(mirror.HeaderPrefix) && k[:len(mirror.HeaderPrefix)] == mirror.HeaderPrefix {
+						if k != mirror.Headers && k != mirror.HeadersMarker {
 							delete(m, k)
 						}
 					}
 				},
-				// Binary values too, in both modes: with emitMirrorMetadata the
-				// entry holds the base64 of the value.
 				nil, nil,
 			},
 			"only the list changed writes the list": {
@@ -191,8 +234,8 @@ func TestRecordHeaders_Marker(t *testing.T) {
 			},
 			"stale marker fails": {
 				func(m opencdc.Metadata) {
-					other := emitted([]kgo.RecordHeader{{Key: "another", Value: []byte("o")}}, mirrorMode)
-					m[mirror.HeadersMarker] = other[mirror.HeadersMarker]
+					another := emitted([]kgo.RecordHeader{{Key: "another", Value: []byte("o")}}, mirrorMode)
+					m[mirror.HeadersMarker] = another[mirror.HeadersMarker]
 				},
 				nil, ErrCodeHeadersConflict,
 			},
@@ -201,15 +244,23 @@ func TestRecordHeaders_Marker(t *testing.T) {
 				nil, ErrCodeHeadersMarkerInvalid,
 			},
 			"marker of another version fails": {
-				func(m opencdc.Metadata) { m[mirror.HeadersMarker] = `{"v":3,"list":"","entries":"","omitted":[]}` },
+				func(m opencdc.Metadata) { m[mirror.HeadersMarker] = `{"v":3,"list":"","entries":""}` },
 				nil, ErrCodeHeadersMarkerInvalid,
 			},
 			"malformed list fails": {
 				func(m opencdc.Metadata) { m[mirror.Headers] = "not json" },
 				nil, ErrCodeHeadersInvalid,
 			},
+			"invalid base64 in a base64 entry fails": {
+				func(m opencdc.Metadata) { m[mirror.HeaderB64Prefix+"x"] = "not base64!" },
+				nil, ErrCodeHeadersInvalid,
+			},
+			"a key in two namespaces fails": {
+				func(m opencdc.Metadata) { m[mirror.HeaderB64Prefix+"x"] = "AA==" },
+				nil, ErrCodeHeadersConflict,
+			},
 		} {
-			t.Run(mode+"/"+name, func(t *testing.T) {
+			t.Run(mode+"/"+tname, func(t *testing.T) {
 				is := is.New(t)
 				md := emitted(testList, mirrorMode)
 				tc.edit(md)
@@ -226,8 +277,8 @@ func TestRecordHeaders_Marker(t *testing.T) {
 	}
 }
 
-// TestRecordHeaders_NoMarker: a record from a producer that predates the marker
-// keeps the entries-agree-with-the-list rule.
+// TestRecordHeaders_NoMarker: a record without a marker never gets the base64
+// namespaces written as text, and the entries must agree with the list.
 func TestRecordHeaders_NoMarker(t *testing.T) {
 	exact := mirror.EncodeHeaders([]kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}})
 	for name, tc := range map[string]struct {
@@ -235,9 +286,17 @@ func TestRecordHeaders_NoMarker(t *testing.T) {
 		want    []kgo.RecordHeader
 		wantErr error
 	}{
-		"agree (binary entry omitted)": {
+		"agree (binary entry omitted by an older source)": {
 			opencdc.Metadata{mirror.Headers: exact, "kafka.header.a": "1"},
 			[]kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}}, nil,
+		},
+		"agree (base64 entry)": {
+			opencdc.Metadata{mirror.Headers: exact, "kafka.header.a": "1", mirror.HeaderB64Prefix + "bin": "/w=="},
+			[]kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}}, nil,
+		},
+		"base64 entry edited": {
+			opencdc.Metadata{mirror.Headers: exact, "kafka.header.a": "1", mirror.HeaderB64Prefix + "bin": "/g=="},
+			nil, ErrCodeHeadersConflict,
 		},
 		"entry edited":  {opencdc.Metadata{mirror.Headers: exact, "kafka.header.a": "2"}, nil, ErrCodeHeadersConflict},
 		"entry added":   {opencdc.Metadata{mirror.Headers: exact, "kafka.header.a": "1", "kafka.header.b": "x"}, nil, ErrCodeHeadersConflict},
@@ -245,6 +304,13 @@ func TestRecordHeaders_NoMarker(t *testing.T) {
 		"entries only": {
 			opencdc.Metadata{"kafka.header.z": "1", "kafka.header.a": "2"},
 			[]kgo.RecordHeader{{Key: "a", Value: []byte("2")}, {Key: "z", Value: []byte("1")}}, nil,
+		},
+		"base64 entries only decode, never written as text": {
+			opencdc.Metadata{mirror.HeaderB64Prefix + "bin": "//4AgA==", mirror.HeaderKeyPrefix + mirror.EncodeEntryKey("\xff"): "AQ=="},
+			[]kgo.RecordHeader{{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}}, {Key: "\xff", Value: []byte{1}}}, nil,
+		},
+		"base64 entry that is not base64 fails": {
+			opencdc.Metadata{mirror.HeaderB64Prefix + "bin": "not base64!"}, nil, ErrCodeHeadersInvalid,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -261,42 +327,44 @@ func TestRecordHeaders_NoMarker(t *testing.T) {
 	}
 }
 
-// v1Marker builds a version 1 marker (no "b64"), as #383 emitted it.
-func v1Marker(md opencdc.Metadata, headers []kgo.RecordHeader, omitted ...string) string {
+// v1Marker builds a version 1 marker, as the first release emitted it (digest of
+// the kafka.header.<key> entries only, with the keys it left out).
+func v1Marker(md opencdc.Metadata, omitted ...string) string {
 	enc := make([]string, len(omitted))
 	for i, k := range omitted {
 		enc[i] = base64.StdEncoding.EncodeToString([]byte(k))
 	}
 	b, _ := json.Marshal(map[string]any{
-		"v": 1, "list": mirror.ListDigest(md[mirror.Headers]), "entries": mirror.EntriesDigest(md), "omitted": enc,
+		"v": 1, "list": mirror.ListDigest(md[mirror.Headers]), "entries": mirror.EntriesDigest(md, 1), "omitted": enc,
 	})
 	return string(b)
 }
 
 // TestRecordHeaders_MarkerV1 keeps the version 1 semantics: a key the marker
-// lists as omitted has no entry, its absence says nothing, and every other
-// entry is the raw value.
+// lists as omitted has no entry and its absence says nothing; every other
+// entry is the raw value. An entry in a base64 namespace on a version 1 record
+// is an added entry, and is decoded.
 func TestRecordHeaders_MarkerV1(t *testing.T) {
 	is := is.New(t)
 	list := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}, {Key: "b", Value: []byte("2")}}
 	md := opencdc.Metadata{mirror.Headers: mirror.EncodeHeaders(list), "kafka.header.a": "1", "kafka.header.b": "2"}
-	md[mirror.HeadersMarker] = v1Marker(md, list, "bin")
+	md[mirror.HeadersMarker] = v1Marker(md, "bin")
 
 	got, err := recordHeaders(hdrRecord(md))
 	is.NoErr(err)
 	is.Equal(got, list)
 
-	delete(md, "kafka.header.a")
-	got, err = recordHeaders(hdrRecord(md))
+	edited := opencdc.Metadata{}
+	for k, v := range md {
+		edited[k] = v
+	}
+	delete(edited, "kafka.header.a")
+	got, err = recordHeaders(hdrRecord(edited))
 	is.NoErr(err)
 	is.Equal(got, []kgo.RecordHeader{{Key: "bin", Value: []byte{0xff}}, {Key: "b", Value: []byte("2")}})
-}
 
-func TestRecordHeaders_InvalidBase64InListedKeyFails(t *testing.T) {
-	is := is.New(t)
-	md := emitted(testList, true)
-	md["kafka.header.bin"] = "not base64!"
-	got, err := recordHeaders(hdrRecord(md))
-	is.True(errors.Is(err, ErrCodeHeadersInvalid))
-	is.Equal(got, nil)
+	md[mirror.HeaderB64Prefix+"added"] = "AQI="
+	got, err = recordHeaders(hdrRecord(md))
+	is.NoErr(err)
+	is.Equal(got, append(append([]kgo.RecordHeader{}, list...), kgo.RecordHeader{Key: "added", Value: []byte{1, 2}}))
 }

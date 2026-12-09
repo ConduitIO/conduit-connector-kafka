@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -49,14 +50,26 @@ const (
 
 	// HeadersMarker records what the source emitted for the headers of a
 	// record, so a destination can tell which view a processor changed: a
-	// digest of kafka.headers, a digest of the kafka.header.<key> entries, and
-	// the keys the source left out of the entries. See HeadersMarkerValue. It
-	// does not start with HeaderPrefix, so it is never a header.
+	// digest of kafka.headers and a digest of the per-key entries. It does not
+	// start with HeaderPrefix, so it is never a header.
 	HeadersMarker = "kafka.headers.marker"
 
 	// HeaderPrefix is the prefix of the lossy kafka.header.<key> metadata
 	// entries, which the destination reads only under allowLossyHeaders.
 	HeaderPrefix = "kafka.header."
+
+	// HeaderB64Prefix is the prefix of the entries of a header whose value is
+	// not valid UTF-8 (emitMirrorMetadata on): kafka.headerb64.<name> holds the
+	// standard padded base64 of the value. The destination always decodes this
+	// namespace and never writes its text as a value. It does not start with
+	// HeaderPrefix.
+	HeaderB64Prefix = "kafka.headerb64."
+
+	// HeaderKeyPrefix is the prefix of the entries of a header whose key is not
+	// valid UTF-8 (emitMirrorMetadata on): kafka.headerkey.<key> carries the
+	// key as unpadded base64url, and the value is the standard padded base64 of
+	// the header value.
+	HeaderKeyPrefix = "kafka.headerkey."
 )
 
 // header is one element of the kafka.headers JSON array. K is base64 of the
@@ -164,39 +177,109 @@ func ParseNullMarker(s string) (bool, error) {
 	}
 }
 
-// headersMarkerVersion is the version of the HeadersMarker format the source
-// writes. Version 1 (no "b64") is still read.
-const headersMarkerVersion = 2
+// Errors of DecodeEntries.
+var (
+	// ErrEntryInvalid is wrapped by DecodeEntries for an entry whose name or
+	// value is not valid base64 where it must be.
+	ErrEntryInvalid = errors.New("invalid kafka.header entry")
+	// ErrEntryDuplicate is wrapped by DecodeEntries when one header key has
+	// entries in more than one namespace, or twice in one.
+	ErrEntryDuplicate = errors.New("duplicate kafka.header entry")
+)
+
+// DecodeEntries returns the per-key view of a record's metadata: header key to
+// header value, from the three namespaces (kafka.header.<name>,
+// kafka.headerb64.<name>, kafka.headerkey.<base64url key>). The base64 ones are
+// decoded here, always, whether or not the record carries a marker, so encoded
+// text is never taken for a value. A key in two namespaces fails with
+// ErrEntryDuplicate and bad base64 with ErrEntryInvalid. nil when there are no
+// entries.
+func DecodeEntries(metadata map[string]string) (map[string]string, error) {
+	var out map[string]string
+	put := func(key, value string, from string) error {
+		if _, dup := out[key]; dup {
+			return fmt.Errorf("%w: a header has more than one entry (%s is one of them); keep one", ErrEntryDuplicate, from)
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[key] = value
+		return nil
+	}
+	for k, v := range metadata {
+		switch {
+		case strings.HasPrefix(k, HeaderPrefix):
+			if err := put(strings.TrimPrefix(k, HeaderPrefix), v, k); err != nil {
+				return nil, err
+			}
+		case strings.HasPrefix(k, HeaderB64Prefix):
+			raw, err := base64.StdEncoding.Strict().DecodeString(v)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s must hold standard padded base64: %v", ErrEntryInvalid, k, err)
+			}
+			if err := put(strings.TrimPrefix(k, HeaderB64Prefix), string(raw), k); err != nil {
+				return nil, err
+			}
+		case strings.HasPrefix(k, HeaderKeyPrefix):
+			key, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimPrefix(k, HeaderKeyPrefix))
+			if err != nil {
+				return nil, fmt.Errorf("%w: the name of %s must be the unpadded base64url of the header key: %v", ErrEntryInvalid, k, err)
+			}
+			raw, err := base64.StdEncoding.Strict().DecodeString(v)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s must hold standard padded base64: %v", ErrEntryInvalid, k, err)
+			}
+			if err := put(string(key), string(raw), k); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// HasEncodedEntries reports whether the metadata has an entry in the
+// kafka.headerb64. or kafka.headerkey. namespace.
+func HasEncodedEntries(metadata map[string]string) bool {
+	for k := range metadata {
+		if strings.HasPrefix(k, HeaderB64Prefix) || strings.HasPrefix(k, HeaderKeyPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// Marker versions. Version 1 (the first release) digests only the
+// kafka.header.<name> entries and lists the keys the source left out of them.
+// Version 2 digests the three namespaces and leaves nothing out. Both are read;
+// the source writes version 2.
+const (
+	headersMarkerV1 = 1
+	headersMarkerV2 = 2
+)
 
 // headersMarker is the JSON value of the HeadersMarker metadata entry.
 type headersMarker struct {
 	Version int `json:"v"`
 	// List is the hex SHA-256 of the kafka.headers value as emitted.
 	List string `json:"list"`
-	// Entries is the hex SHA-256 of the kafka.header.<key> entries as emitted
-	// (see EntriesDigest).
+	// Entries is the hex SHA-256 of the per-key entries as emitted (see
+	// EntriesDigest).
 	Entries string `json:"entries"`
-	// Omitted is the base64 of each header key that has no kafka.header.<key>
-	// entry as emitted, sorted: with emitMirrorMetadata on the source omits
-	// the entry of a key or value that is not valid UTF-8.
-	Omitted []string `json:"omitted"`
-	// Encoded is the base64 of each header key whose kafka.header.<key> entry
-	// holds the standard padded base64 of the header value instead of its bytes,
-	// sorted: with emitMirrorMetadata on, a value that is not valid UTF-8 cannot
-	// be a protobuf string, so it is emitted this way and a processor can still
-	// edit or delete the entry. Version 2.
-	Encoded []string `json:"b64,omitempty"`
+	// Omitted (version 1 only) is the base64 of each header key that has no
+	// kafka.header.<key> entry as emitted, sorted.
+	Omitted []string `json:"omitted,omitempty"`
 }
 
 // HeadersState is what a HeadersMarker says the source emitted.
 type HeadersState struct {
+	// Version is the marker version, 1 or 2.
+	Version int
 	// List and Entries are the digests of the emitted kafka.headers value and
-	// of the emitted kafka.header.<key> entries.
+	// of the emitted per-key entries.
 	List, Entries string
-	// Omitted holds the header keys with no kafka.header.<key> entry.
+	// Omitted (version 1) holds the header keys with no kafka.header.<key>
+	// entry, whose absence says nothing.
 	Omitted map[string]bool
-	// Encoded holds the header keys whose entry is base64 of the value.
-	Encoded map[string]bool
 }
 
 // ListDigest returns the digest of a kafka.headers value.
@@ -205,14 +288,16 @@ func ListDigest(headers string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// EntriesDigest returns the digest of the kafka.header.<key> entries of a
-// metadata map: SHA-256 over the entries sorted by key, each as a length
+// EntriesDigest returns the digest of the per-key entries of a metadata map for
+// a marker version: SHA-256 over the entries sorted by key, each as a length
 // prefixed key and value, so no two different sets of entries share a digest
-// by concatenation.
-func EntriesDigest(metadata map[string]string) string {
+// by concatenation. Version 1 covers kafka.header.<key> only, version 2 all
+// three namespaces.
+func EntriesDigest(metadata map[string]string, version int) string {
 	keys := make([]string, 0, len(metadata))
 	for k := range metadata {
-		if strings.HasPrefix(k, HeaderPrefix) {
+		if strings.HasPrefix(k, HeaderPrefix) ||
+			(version >= headersMarkerV2 && (strings.HasPrefix(k, HeaderB64Prefix) || strings.HasPrefix(k, HeaderKeyPrefix))) {
 			keys = append(keys, k)
 		}
 	}
@@ -228,34 +313,15 @@ func EntriesDigest(metadata map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// EncodeHeadersMarker returns the HeadersMarker value for a record whose
-// metadata the source has finished building: metadata must already hold
-// kafka.headers and the kafka.header.<key> entries it will emit, and headers
-// are the record's Kafka headers. encoded lists the header keys whose entry the
-// source emitted as base64 of the value (see EncodeEntryValue).
-func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader, encoded []string) string {
-	m := headersMarker{
-		Version: headersMarkerVersion,
+// EncodeHeadersMarker returns the version 2 HeadersMarker value for a record
+// whose metadata the source has finished building: metadata must already hold
+// kafka.headers and every per-key entry it will emit.
+func EncodeHeadersMarker(metadata map[string]string) string {
+	b, err := json.Marshal(headersMarker{
+		Version: headersMarkerV2,
 		List:    ListDigest(metadata[Headers]),
-		Entries: EntriesDigest(metadata),
-		Omitted: []string{},
-	}
-	seen := make(map[string]bool, len(headers))
-	for _, h := range headers {
-		if seen[h.Key] {
-			continue
-		}
-		seen[h.Key] = true
-		if _, ok := metadata[HeaderPrefix+h.Key]; !ok {
-			m.Omitted = append(m.Omitted, base64.StdEncoding.EncodeToString([]byte(h.Key)))
-		}
-	}
-	sort.Strings(m.Omitted)
-	for _, k := range encoded {
-		m.Encoded = append(m.Encoded, base64.StdEncoding.EncodeToString([]byte(k)))
-	}
-	sort.Strings(m.Encoded)
-	b, err := json.Marshal(m)
+		Entries: EntriesDigest(metadata, headersMarkerV2),
+	})
 	if err != nil {
 		panic(fmt.Errorf("error marshaling %s: %w", HeadersMarker, err)) // cannot happen: strings and ints
 	}
@@ -263,8 +329,8 @@ func EncodeHeadersMarker(metadata map[string]string, headers []kgo.RecordHeader,
 }
 
 // DecodeHeadersMarker decodes a HeadersMarker value strictly: unknown fields,
-// another version, a digest that is not 64 hex characters, a key that is not
-// standard padded base64 and trailing content all fail.
+// another version, a digest that is not 64 hex characters, "omitted" in version
+// 2, a key that is not standard padded base64 and trailing content all fail.
 func DecodeHeadersMarker(s string) (HeadersState, error) {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.DisallowUnknownFields()
@@ -276,15 +342,18 @@ func DecodeHeadersMarker(s string) (HeadersState, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return HeadersState{}, fmt.Errorf("invalid %s: trailing data", HeadersMarker)
 	}
-	if m.Version != 1 && m.Version != headersMarkerVersion {
+	if m.Version != headersMarkerV1 && m.Version != headersMarkerV2 {
 		return HeadersState{}, fmt.Errorf("invalid %s: unsupported version %d", HeadersMarker, m.Version)
+	}
+	if m.Version == headersMarkerV2 && len(m.Omitted) > 0 {
+		return HeadersState{}, fmt.Errorf("invalid %s: \"omitted\" is a version 1 field", HeadersMarker)
 	}
 	for _, d := range []string{m.List, m.Entries} {
 		if b, err := hex.DecodeString(d); err != nil || len(b) != sha256.Size {
 			return HeadersState{}, fmt.Errorf("invalid %s: digest %q is not a SHA-256 in hex", HeadersMarker, d)
 		}
 	}
-	st := HeadersState{List: m.List, Entries: m.Entries, Omitted: make(map[string]bool, len(m.Omitted))}
+	st := HeadersState{Version: m.Version, List: m.List, Entries: m.Entries, Omitted: make(map[string]bool, len(m.Omitted))}
 	for _, k := range m.Omitted {
 		key, err := base64.StdEncoding.Strict().DecodeString(k)
 		if err != nil {
@@ -292,33 +361,13 @@ func DecodeHeadersMarker(s string) (HeadersState, error) {
 		}
 		st.Omitted[string(key)] = true
 	}
-	if len(m.Encoded) > 0 {
-		if m.Version < 2 {
-			return HeadersState{}, fmt.Errorf("invalid %s: \"b64\" needs version 2", HeadersMarker)
-		}
-		st.Encoded = make(map[string]bool, len(m.Encoded))
-		for _, k := range m.Encoded {
-			key, err := base64.StdEncoding.Strict().DecodeString(k)
-			if err != nil {
-				return HeadersState{}, fmt.Errorf("invalid %s: b64 key is not standard padded base64: %w", HeadersMarker, err)
-			}
-			st.Encoded[string(key)] = true
-		}
-	}
 	return st, nil
 }
 
-// EncodeEntryValue returns the kafka.header.<key> entry value for a header
-// value that is not valid UTF-8: its standard padded base64. DecodeEntryValue
-// reverses it.
+// EncodeEntryValue returns the standard padded base64 of a header value, the
+// value of a kafka.headerb64.<name> or kafka.headerkey.<key> entry.
 func EncodeEntryValue(value []byte) string { return base64.StdEncoding.EncodeToString(value) }
 
-// DecodeEntryValue reverses EncodeEntryValue and fails on anything that is not
-// standard padded base64.
-func DecodeEntryValue(s string) ([]byte, error) {
-	b, err := base64.StdEncoding.Strict().DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("not standard padded base64: %w", err)
-	}
-	return b, nil
-}
+// EncodeEntryKey returns the name part of a kafka.headerkey.<key> entry: the
+// unpadded base64url of the header key.
+func EncodeEntryKey(key string) string { return base64.RawURLEncoding.EncodeToString([]byte(key)) }
