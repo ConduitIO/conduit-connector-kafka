@@ -65,13 +65,9 @@ import (
 // Invariant 6: headers are data. There is no path that drops or rewrites one
 // the user did not edit, and none that guesses between two edits.
 func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
-	entries, err := mirror.DecodeEntries(r.Metadata)
+	entries, err := decodeEntries(r.Metadata)
 	if err != nil {
-		code := ErrCodeHeadersInvalid
-		if errors.Is(err, mirror.ErrEntryDuplicate) {
-			code = ErrCodeHeadersConflict
-		}
-		return nil, fmt.Errorf("%w: %v", code, err)
+		return nil, err
 	}
 
 	markerValue, hasMarker := r.Metadata[mirror.HeadersMarker]
@@ -150,6 +146,22 @@ func checkEntriesAgree(entries map[string]string, list []kgo.RecordHeader) error
 		}
 	}
 	return nil
+}
+
+// decodeEntries decodes the per-key entries of a record (mirror.DecodeEntries)
+// and gives a failure its code: one key in more than one namespace is
+// ErrCodeHeadersConflict, anything else ErrCodeHeadersInvalid. Every path that
+// reads the entries goes through it, so a record gets one code on all of them.
+func decodeEntries(metadata opencdc.Metadata) (map[string]string, error) {
+	entries, err := mirror.DecodeEntries(metadata)
+	if err != nil {
+		code := ErrCodeHeadersInvalid
+		if errors.Is(err, mirror.ErrEntryDuplicate) {
+			code = ErrCodeHeadersConflict
+		}
+		return nil, fmt.Errorf("%w: %v", code, err)
+	}
+	return entries, nil
 }
 
 // entryHeaders returns one header per entry, ordered by key, skipping the keys
