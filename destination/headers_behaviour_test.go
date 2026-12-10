@@ -68,3 +68,32 @@ func TestBehaviour_LossyHeadersNeverWriteEncodedText(t *testing.T) {
 		{Key: "bin", Value: []byte{0xff, 0xfe, 0x00, 0x80}},
 	})
 }
+
+// TestBehaviour_DuplicateEntryIsConflictOnBothPaths: one header in two
+// namespaces is KAFKA_HEADERS_CONFLICT on the non-mirror path and on the lossy
+// mirror path, not KAFKA_HEADERS_INVALID on the second.
+func TestBehaviour_DuplicateEntryIsConflictOnBothPaths(t *testing.T) {
+	dup := func(md opencdc.Metadata) opencdc.Metadata {
+		md["kafka.header.bin"] = "x"
+		md["kafka.headerb64.bin"] = "//4="
+		return md
+	}
+
+	t.Run("non-mirror", func(t *testing.T) {
+		is := is.New(t)
+		_, err := recordHeaders(opencdc.Record{Metadata: dup(opencdc.Metadata{})})
+		is.True(errors.Is(err, ErrCodeHeadersConflict))
+		is.True(!errors.Is(err, ErrCodeHeadersInvalid))
+	})
+
+	t.Run("lossy mirror", func(t *testing.T) {
+		is := is.New(t)
+		md := validMirrorMetadata()
+		delete(md, "kafka.headers")
+		_, err := buildMirrorRecord(opencdc.Record{
+			Key: opencdc.RawData("k"), Payload: opencdc.Change{After: opencdc.RawData("v")}, Metadata: dup(md),
+		}, true)
+		is.True(errors.Is(err, ErrCodeHeadersConflict))
+		is.True(!errors.Is(err, ErrCodeHeadersInvalid))
+	})
+}

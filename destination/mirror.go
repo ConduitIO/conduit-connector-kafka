@@ -74,11 +74,7 @@ func mirrorHeaders(r opencdc.Record, allowLossy bool) ([]kgo.RecordHeader, error
 	s, ok := r.Metadata[mirror.Headers]
 	if !ok {
 		if allowLossy {
-			h, err := lossyHeaders(r.Metadata)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrCodeHeadersInvalid, err)
-			}
-			return h, nil
+			return lossyHeaders(r.Metadata)
 		}
 		return nil, fmt.Errorf("%w: %s is missing; set emitMirrorMetadata on the source or allowLossyHeaders",
 			ErrCodeHeadersMissing, mirror.Headers)
@@ -95,7 +91,7 @@ func mirrorHeaders(r opencdc.Record, allowLossy bool) ([]kgo.RecordHeader, error
 // text). Repeated keys are collapsed and order is not preserved; this path is
 // used only under the explicit allowLossyHeaders escape hatch.
 func lossyHeaders(metadata opencdc.Metadata) ([]kgo.RecordHeader, error) {
-	entries, err := mirror.DecodeEntries(metadata)
+	entries, err := decodeEntries(metadata)
 	if err != nil {
 		return nil, err
 	}
