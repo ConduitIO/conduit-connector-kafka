@@ -15,6 +15,7 @@
 package mirror
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -137,27 +138,47 @@ func TestParseNullMarker(t *testing.T) {
 }
 
 func TestHeadersMarker_RoundTripAndDigests(t *testing.T) {
-	headers := []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "bin", Value: []byte{0xff}}}
-	md := map[string]string{Headers: EncodeHeaders(headers), HeaderPrefix + "a": "1"} // bin omitted
-	st, err := DecodeHeadersMarker(EncodeHeadersMarker(md, headers))
+	md := map[string]string{
+		Headers:                EncodeHeaders([]kgo.RecordHeader{{Key: "a", Value: []byte("1")}}),
+		HeaderPrefix + "a":     "1",
+		HeaderB64Prefix + "b":  "/w==",
+		HeaderKeyPrefix + "_w": "AQ==",
+	}
+	st, err := DecodeHeadersMarker(EncodeHeadersMarker(md))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.List != ListDigest(md[Headers]) || st.Entries != EntriesDigest(md) {
-		t.Fatalf("digests do not match: %+v", st)
+	if st.Version != 2 || st.List != ListDigest(md[Headers]) || st.Entries != EntriesDigest(md, 2) || len(st.Omitted) != 0 {
+		t.Fatalf("marker does not match: %+v", st)
 	}
-	if len(st.Omitted) != 1 || !st.Omitted["bin"] {
-		t.Fatalf("omitted = %v, want only bin", st.Omitted)
-	}
-	// The entries digest ignores other metadata and changes with any entry.
-	before := EntriesDigest(md)
+	// The entries digest ignores other metadata and changes with an entry in
+	// any namespace; version 1 covers kafka.header.<key> only.
+	before, beforeV1 := EntriesDigest(md, 2), EntriesDigest(md, 1)
 	md["other"] = "x"
-	if EntriesDigest(md) != before {
+	if EntriesDigest(md, 2) != before {
 		t.Fatal("digest changed with a non-header key")
 	}
+	md[HeaderB64Prefix+"b"] = "/g=="
+	if EntriesDigest(md, 2) == before {
+		t.Fatal("digest did not change with a kafka.headerb64 entry")
+	}
+	if EntriesDigest(md, 1) != beforeV1 {
+		t.Fatal("version 1 digest covers a kafka.headerb64 entry")
+	}
 	md[HeaderPrefix+"a"] = "2"
-	if EntriesDigest(md) == before {
-		t.Fatal("digest did not change with an entry")
+	if EntriesDigest(md, 1) == beforeV1 {
+		t.Fatal("version 1 digest did not change with a kafka.header entry")
+	}
+}
+
+func TestDecodeHeadersMarker_V1(t *testing.T) {
+	d := strings.Repeat("0", 64)
+	st, err := DecodeHeadersMarker(`{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":["Ymlu"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Version != 1 || !st.Omitted["bin"] {
+		t.Fatalf("v1 marker decoded as %+v", st)
 	}
 }
 
@@ -165,14 +186,42 @@ func TestDecodeHeadersMarker_RejectsMalformed(t *testing.T) {
 	d := strings.Repeat("0", 64)
 	for name, in := range map[string]string{
 		"not json":       "{",
-		"unknown field":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[],"x":1}`,
-		"version":        `{"v":2,"list":"` + d + `","entries":"` + d + `","omitted":[]}`,
-		"short digest":   `{"v":1,"list":"00","entries":"` + d + `","omitted":[]}`,
+		"unknown field":  `{"v":2,"list":"` + d + `","entries":"` + d + `","x":1}`,
+		"version":        `{"v":3,"list":"` + d + `","entries":"` + d + `"}`,
+		"short digest":   `{"v":2,"list":"00","entries":"` + d + `"}`,
+		"v2 omitted":     `{"v":2,"list":"` + d + `","entries":"` + d + `","omitted":["YQ=="]}`,
 		"bad base64 key": `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":["!"]}`,
-		"trailing data":  `{"v":1,"list":"` + d + `","entries":"` + d + `","omitted":[]} {}`,
+		"trailing data":  `{"v":2,"list":"` + d + `","entries":"` + d + `"} {}`,
 	} {
 		if _, err := DecodeHeadersMarker(in); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+}
+
+func TestDecodeEntries(t *testing.T) {
+	is := is.New(t)
+	got, err := DecodeEntries(map[string]string{
+		HeaderPrefix + "text":   "t",
+		HeaderB64Prefix + "bin": "//4=",
+		HeaderKeyPrefix + "_w":  "AAE=", // key {0xff}
+		"opencdc.createdAt":     "1",
+		"kafka.headers":         "[]",
+		"kafka.headers.marker":  "{}",
+	})
+	is.NoErr(err)
+	is.Equal(got, map[string]string{"text": "t", "bin": "\xff\xfe", string([]byte{0xff}): "\x00\x01"})
+
+	for name, md := range map[string]map[string]string{
+		"bad b64 value":   {HeaderB64Prefix + "bin": "not base64!"},
+		"unpadded value":  {HeaderB64Prefix + "bin": "//4"},
+		"bad key name":    {HeaderKeyPrefix + "!!": "AA=="},
+		"padded key name": {HeaderKeyPrefix + "_w==": "AA=="},
+	} {
+		_, err := DecodeEntries(md)
+		is.True(errors.Is(err, ErrEntryInvalid)) // name
+		_ = name
+	}
+	_, err = DecodeEntries(map[string]string{HeaderPrefix + "k": "t", HeaderB64Prefix + "k": "AA=="})
+	is.True(errors.Is(err, ErrEntryDuplicate))
 }

@@ -152,42 +152,42 @@ func TestDestination_Integration_HeadersNonMirrorProcessorEdit(t *testing.T) {
 	})
 }
 
-// TestDestination_Integration_HeadersNonMirrorRemoval: removing kafka.header.*
-// entries removes the headers, in the default output (binary ones included) and
-// with emitMirrorMetadata on (a key the source left out of the entries is not
-// removed by its absence).
+// TestDestination_Integration_HeadersNonMirrorRemoval: removing a per-key entry
+// removes its header, whatever the header: a text one, a binary value and a
+// binary key, in the default output and with emitMirrorMetadata on (where the
+// last two are in the kafka.headerb64. and kafka.headerkey. namespaces).
 func TestDestination_Integration_HeadersNonMirrorRemoval(t *testing.T) {
+	binKey := string([]byte{0xff, 0xfe})
 	in := []kgo.RecordHeader{
 		{Key: "secret", Value: []byte("s")},
 		{Key: "bin", Value: []byte{0xff, 0x00}},
 		{Key: "keep", Value: []byte("k")},
+		{Key: binKey, Value: []byte("kv")},
 	}
+	deleteWhere := func(match func(string) bool) func(*opencdc.Record) {
+		return func(r *opencdc.Record) {
+			for k := range r.Metadata {
+				if match(k) {
+					delete(r.Metadata, k)
+				}
+			}
+		}
+	}
+	perKey := func(k string) bool {
+		return strings.HasPrefix(k, "kafka.header.") || strings.HasPrefix(k, "kafka.headerb64.") || strings.HasPrefix(k, "kafka.headerkey.")
+	}
+	mirrorSrc := map[string]string{"emitMirrorMetadata": "true"}
 	for name, tc := range map[string]struct {
 		src    map[string]string
 		edit   func(*opencdc.Record)
 		expect []kgo.RecordHeader
 	}{
-		"default: delete one": {
-			nil,
-			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.secret") },
-			in[1:],
-		},
-		"default: delete every entry": {
-			nil,
-			func(r *opencdc.Record) {
-				for k := range r.Metadata {
-					if strings.HasPrefix(k, "kafka.header.") {
-						delete(r.Metadata, k)
-					}
-				}
-			},
-			nil,
-		},
-		"mirror: delete secret": {
-			map[string]string{"emitMirrorMetadata": "true"},
-			func(r *opencdc.Record) { delete(r.Metadata, "kafka.header.secret") },
-			in[1:],
-		},
+		"default: delete one":             {nil, deleteWhere(func(k string) bool { return k == "kafka.header.secret" }), []kgo.RecordHeader{in[1], in[2], in[3]}},
+		"default: delete every entry":     {nil, deleteWhere(perKey), nil},
+		"mirror: delete secret":           {mirrorSrc, deleteWhere(func(k string) bool { return k == "kafka.header.secret" }), []kgo.RecordHeader{in[1], in[2], in[3]}},
+		"mirror: delete the binary value": {mirrorSrc, deleteWhere(func(k string) bool { return k == "kafka.headerb64.bin" }), []kgo.RecordHeader{in[0], in[2], in[3]}},
+		"mirror: delete the binary key":   {mirrorSrc, deleteWhere(func(k string) bool { return strings.HasPrefix(k, "kafka.headerkey.") }), in[:3]},
+		"mirror: delete every entry":      {mirrorSrc, deleteWhere(perKey), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
@@ -212,4 +212,28 @@ func TestDestination_Integration_HeadersNonMirrorListRewrite(t *testing.T) {
 		func(r *opencdc.Record) { r.Metadata["kafka.headers"] = mirror.EncodeHeaders(rewritten) })
 	is.Equal(len(got), 1)
 	is.Equal(got[0].Headers, rewritten)
+}
+
+// TestDestination_Integration_HeadersNonMirrorEditAddBase64: with
+// emitMirrorMetadata on, a processor edits a binary value through its
+// kafka.headerb64.<key> entry (the destination writes the decoded bytes) and
+// adds a new binary header and a binary-key header through the base64
+// namespaces.
+func TestDestination_Integration_HeadersNonMirrorEditAddBase64(t *testing.T) {
+	is := is.New(t)
+	got := copyNonMirror(t, map[string]string{"emitMirrorMetadata": "true"}, []*kgo.Record{{
+		Key: []byte("k"), Value: []byte("v"),
+		Headers: []kgo.RecordHeader{{Key: "text", Value: []byte("t")}, {Key: "bin", Value: []byte{0xff, 0x00}}},
+	}}, func(r *opencdc.Record) {
+		r.Metadata["kafka.headerb64.bin"] = "//4="  // edit: 0xff 0xfe
+		r.Metadata["kafka.headerb64.addb"] = "gAE=" // add: 0x80 0x01
+		r.Metadata["kafka.headerkey._g"] = "AQI="   // add, key 0xfe: 0x01 0x02
+	})
+	is.Equal(len(got), 1)
+	is.Equal(got[0].Headers, []kgo.RecordHeader{
+		{Key: "text", Value: []byte("t")},
+		{Key: "bin", Value: []byte{0xff, 0xfe}},
+		{Key: "addb", Value: []byte{0x80, 0x01}},
+		{Key: "\xfe", Value: []byte{1, 2}},
+	})
 }

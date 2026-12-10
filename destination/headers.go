@@ -15,9 +15,9 @@
 package destination
 
 import (
+	"errors"
 	"fmt"
 	"sort"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -27,8 +27,9 @@ import (
 
 // recordHeaders builds the Kafka headers of a record outside mirror mode.
 //
-// Only the `kafka.header.` metadata prefix, `kafka.headers` and
-// `kafka.headers.marker` are read. Conduit-internal metadata (opencdc.*,
+// Only the per-key entries (`kafka.header.<name>`, `kafka.headerb64.<name>`
+// and `kafka.headerkey.<base64url key>`, see mirror.DecodeEntries),
+// `kafka.headers` and `kafka.headers.marker` are read. Conduit-internal metadata (opencdc.*,
 // conduit.*) and every other metadata key are never written as a header.
 //
 // There are two encodings, the two the source emits:
@@ -64,14 +65,13 @@ import (
 // Invariant 6: headers are data. There is no path that drops or rewrites one
 // the user did not edit, and none that guesses between two edits.
 func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
-	var entries map[string]string
-	for k, v := range r.Metadata {
-		if strings.HasPrefix(k, mirror.HeaderPrefix) {
-			if entries == nil {
-				entries = make(map[string]string)
-			}
-			entries[strings.TrimPrefix(k, mirror.HeaderPrefix)] = v
+	entries, err := mirror.DecodeEntries(r.Metadata)
+	if err != nil {
+		code := ErrCodeHeadersInvalid
+		if errors.Is(err, mirror.ErrEntryDuplicate) {
+			code = ErrCodeHeadersConflict
 		}
+		return nil, fmt.Errorf("%w: %v", code, err)
 	}
 
 	markerValue, hasMarker := r.Metadata[mirror.HeadersMarker]
@@ -79,7 +79,6 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 
 	var state mirror.HeadersState
 	if hasMarker {
-		var err error
 		state, err = mirror.DecodeHeadersMarker(markerValue)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v; fix or remove the %s metadata entry",
@@ -107,7 +106,12 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 	}
 
 	listChanged := mirror.ListDigest(listValue) != state.List
-	entriesChanged := mirror.EntriesDigest(r.Metadata) != state.Entries
+	entriesChanged := mirror.EntriesDigest(r.Metadata, state.Version) != state.Entries
+	// A version 1 digest covers kafka.header.<key> only, so an entry in another
+	// namespace is an entry the source did not emit.
+	if state.Version == 1 && mirror.HasEncodedEntries(r.Metadata) {
+		entriesChanged = true
+	}
 	switch {
 	case listChanged && entriesChanged:
 		return nil, fmt.Errorf("%w: both %s and the %s<key> entries changed since the source emitted them; "+

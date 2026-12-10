@@ -43,10 +43,10 @@ always emits it when the record has headers: the full ordered list as JSON
 separate elements, binary keys and values, and null kept apart from empty.
 The `kafka.header.<key>` entries are a last-value-wins view kept for existing
 processors. With every record that has headers the source also emits
-`kafka.headers.marker`, a JSON value holding a digest of `kafka.headers`, a
-digest of the `kafka.header.<key>` entries as emitted, and the keys it left
-out of the entries (see below). The Kafka destination uses it to tell which
-of the two a processor changed (see the destination's Headers section). The
+`kafka.headers.marker`, a JSON value holding a digest of `kafka.headers` and
+a digest of the per-key entries as emitted. The Kafka destination uses it to
+tell which of the two a processor changed (see the destination's Headers
+section). The
 marker, the list and the entries together add roughly 2.4 to 2.7 times the
 size of short headers to each record's metadata.
 
@@ -61,11 +61,15 @@ and at teardown. A future version will omit such entries by default, after
 the deprecation period
 ([#319](https://github.com/ConduitIO/conduit-connector-kafka/issues/319)).
 
-With `emitMirrorMetadata` on, the source omits such a `kafka.header.<key>`
-entry instead (the raw bytes stay in `kafka.headers`) and logs
-`KAFKA_LEGACY_HEADER_OMITTED` at WARN once per header key, with the key as
-base64 in `header_key_b64`, and counts the entries in
-`kafka_source_legacy_header_omitted_total`. The record is still delivered.
+With `emitMirrorMetadata` on, the record stays safe to marshal and no header
+is left out of the per-key view. A header whose value is not valid UTF-8 is
+emitted as `kafka.headerb64.<key>` holding the standard padded base64 of the
+value, and a header whose key is not valid UTF-8 as
+`kafka.headerkey.<key>`, where `<key>` is the unpadded base64url of the key
+and the value is the standard padded base64 of the header value. A
+processor can edit or delete such an entry like any other; the Kafka
+destination always decodes these two namespaces. `kafka.header.<key>` keeps
+its raw value for every header in the default output, as before.
 
 ### Batching
 
@@ -108,45 +112,48 @@ info on configuring the output format.
 ### Headers
 
 Outside mirror mode the destination writes the record's Kafka headers. It
-reads only the `kafka.header.<name>` metadata entries, `kafka.headers` and
-`kafka.headers.marker`; `opencdc.*`, `conduit.*` and every other metadata key
+reads only the per-key entries (`kafka.header.<name>`,
+`kafka.headerb64.<name>` and `kafka.headerkey.<base64url key>`),
+`kafka.headers` and `kafka.headers.marker`; `opencdc.*`, `conduit.*` and every other metadata key
 are never written as a header.
 
 - Without `kafka.headers` (a record from another producer) it writes one
-  header per `kafka.header.<name>` entry, ordered by name. The value is the
-  entry's bytes verbatim, binary included, and an empty entry is an empty
-  value. Repeated keys and null values cannot be restored from these
+  header per per-key entry, ordered by name. The value of a
+  `kafka.header.<name>` entry is its bytes verbatim, binary included, and an
+  empty entry is an empty value; a `kafka.headerb64.<name>` or
+  `kafka.headerkey.<key>` entry is base64 decoded first, and invalid base64
+  fails the record with `KAFKA_HEADERS_INVALID`. A key with entries in two
+  namespaces fails it with `KAFKA_HEADERS_CONFLICT`. Repeated keys and null values cannot be restored from these
   entries.
 - With `kafka.headers` (the Kafka source emits it) the list is the source of
   truth: order, repeated keys, binary keys and values, and null against
   empty values arrive unchanged. The source also emits
-  `kafka.headers.marker`: a digest of the list, a digest of the
-  `kafka.header.<name>` entries as emitted, and the keys it left out of the
-  entries (with `emitMirrorMetadata` on, a key or value that is not valid
-  UTF-8). The destination compares the digests with what it received:
+  `kafka.headers.marker`: a digest of the list and a digest of the per-key
+  entries as emitted (version 2; a version 1 marker, which digests
+  `kafka.header.<name>` only and lists the keys it left out, is still read).
+  The destination compares the digests with what it received:
   - neither changed: the list is written;
   - only the entries changed (a processor edited, added or removed
-    `kafka.header.<name>` entries): the changes are applied to the list. An
+    per-key entries): the changes are applied to the list. An
     entry equal to the last value of its key leaves the key as the list has
     it. A different entry replaces all values of that key with the one
     value, at the position of the key's first element. An entry for a key not
-    in the list is appended. A key of the list with no entry is removed,
-    unless the source never emitted an entry for it, so with
-    `emitMirrorMetadata` on a header with a binary value is removed by editing
-    `kafka.headers`;
+    in the list is appended. A key of the list with no entry in any namespace is
+    removed (only for a version 1 marker, the keys it lists as left out are
+    kept);
   - only `kafka.headers` changed: the list is written;
   - both changed, `kafka.headers` removed, or a marker that does not describe
     the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Change one of
     them, or remove `kafka.headers.marker` to write the list as it is.
 - A `kafka.headers` without a marker (a source that predates it) is written
   as the list, and the record fails with `KAFKA_HEADERS_CONFLICT` if the
-  `kafka.header.<name>` entries disagree with it.
+  per-key entries disagree with it.
 
 A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID` and a
 malformed marker with `KAFKA_HEADERS_MARKER_INVALID`. A header is written,
 edited or removed by the user, never dropped silently. To send records
 without headers, remove `kafka.headers`, `kafka.headers.marker` and the
-`kafka.header.*` entries with a processor. Before
+per-key entries with a processor. Before
 [#380](https://github.com/ConduitIO/conduit-connector-kafka/issues/380)
 the destination dropped all headers outside mirror mode: consumers of the
 destination topic now see them.
@@ -416,8 +423,7 @@ increase: that partition may now be out of order),
 `kafka_destination_topic_config_refresh_failures_total{topic,class}`,
 `kafka_destination_unchecked_topic_config{topic}`,
 `kafka_destination_lossy_header_fallback_total{topic}`,
-`kafka_destination_produce_timeouts_total{topic}` and
-`kafka_source_legacy_header_omitted_total{topic}`. A standalone connector or
+`kafka_destination_produce_timeouts_total{topic}`. A standalone connector or
 an embedded Conduit does not expose them; the same names are log fields
 there. Every error code, its cause and its fix are in
 `docs/operations/kafka-mirror.md` in the connector repository.

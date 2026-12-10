@@ -16,8 +16,6 @@ package destination
 
 import (
 	"fmt"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -76,7 +74,11 @@ func mirrorHeaders(r opencdc.Record, allowLossy bool) ([]kgo.RecordHeader, error
 	s, ok := r.Metadata[mirror.Headers]
 	if !ok {
 		if allowLossy {
-			return lossyHeaders(r.Metadata), nil
+			h, err := lossyHeaders(r.Metadata)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrCodeHeadersInvalid, err)
+			}
+			return h, nil
 		}
 		return nil, fmt.Errorf("%w: %s is missing; set emitMirrorMetadata on the source or allowLossyHeaders",
 			ErrCodeHeadersMissing, mirror.Headers)
@@ -88,26 +90,16 @@ func mirrorHeaders(r opencdc.Record, allowLossy bool) ([]kgo.RecordHeader, error
 	return h, nil
 }
 
-// lossyHeaders rebuilds headers from the kafka.header.<k> metadata entries.
-// Repeated keys are collapsed and order is not preserved; this path is used
-// only under the explicit allowLossyHeaders escape hatch.
-func lossyHeaders(metadata opencdc.Metadata) []kgo.RecordHeader {
-	var keys []string
-	for k := range metadata {
-		if strings.HasPrefix(k, mirror.HeaderPrefix) {
-			keys = append(keys, k)
-		}
+// lossyHeaders rebuilds headers from the per-key metadata entries
+// (mirror.DecodeEntries: the base64 namespaces are decoded, never written as
+// text). Repeated keys are collapsed and order is not preserved; this path is
+// used only under the explicit allowLossyHeaders escape hatch.
+func lossyHeaders(metadata opencdc.Metadata) ([]kgo.RecordHeader, error) {
+	entries, err := mirror.DecodeEntries(metadata)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(keys)
-
-	out := make([]kgo.RecordHeader, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, kgo.RecordHeader{
-			Key:   strings.TrimPrefix(k, mirror.HeaderPrefix),
-			Value: []byte(metadata[k]),
-		})
-	}
-	return out
+	return entryHeaders(entries, nil), nil
 }
 
 func mirrorTimestamp(metadata opencdc.Metadata) (time.Time, error) {
