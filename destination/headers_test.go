@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
@@ -367,4 +368,78 @@ func TestRecordHeaders_MarkerV1(t *testing.T) {
 	got, err = recordHeaders(hdrRecord(md))
 	is.NoErr(err)
 	is.Equal(got, append(append([]kgo.RecordHeader{}, list...), kgo.RecordHeader{Key: "added", Value: []byte{1, 2}}))
+}
+
+// TestRecordHeaders_ConflictMessageIsAccurate pins the advice in the
+// KAFKA_HEADERS_CONFLICT error of a record whose list and entries both changed.
+// The text once said to remove kafka.headers.marker "to write what is there";
+// without a marker the entries must still agree with the list, so that advice
+// failed with the same code. The test asserts the wording and that each
+// action it names does what it says.
+func TestRecordHeaders_ConflictMessageIsAccurate(t *testing.T) {
+	editedList := mirror.EncodeHeaders([]kgo.RecordHeader{{Key: "only", Value: []byte("list")}})
+	bothChanged := func() opencdc.Metadata {
+		md := emitted(testList, false)
+		md[mirror.Headers] = editedList
+		delete(md, "kafka.header.secret")
+		return md
+	}
+
+	t.Run("message", func(t *testing.T) {
+		is := is.New(t)
+		_, err := recordHeaders(hdrRecord(bothChanged()))
+		is.True(errors.Is(err, ErrCodeHeadersConflict))
+		msg := err.Error()
+		is.True(strings.Contains(msg, "undo the edit to one of them"))
+		is.True(strings.Contains(msg, "Removing kafka.headers.marker alone does not help"))
+		is.True(!strings.Contains(msg, "to write what is there"))
+	})
+
+	t.Run("removing the marker alone still conflicts", func(t *testing.T) {
+		is := is.New(t)
+		md := bothChanged()
+		delete(md, mirror.HeadersMarker)
+		_, err := recordHeaders(hdrRecord(md))
+		is.True(errors.Is(err, ErrCodeHeadersConflict))
+	})
+
+	t.Run("undoing the entry edit writes the list", func(t *testing.T) {
+		is := is.New(t)
+		md := emitted(testList, false)
+		md[mirror.Headers] = editedList
+		got, err := recordHeaders(hdrRecord(md))
+		is.NoErr(err)
+		is.Equal(got, []kgo.RecordHeader{{Key: "only", Value: []byte("list")}})
+	})
+
+	t.Run("undoing the list edit applies the entry edit", func(t *testing.T) {
+		is := is.New(t)
+		md := emitted(testList, false)
+		delete(md, "kafka.header.secret")
+		got, err := recordHeaders(hdrRecord(md))
+		is.NoErr(err)
+		is.Equal(got, without(testList, "secret"))
+	})
+
+	t.Run("removing the list and the marker writes the entries only", func(t *testing.T) {
+		is := is.New(t)
+		md := bothChanged()
+		delete(md, mirror.Headers)
+		delete(md, mirror.HeadersMarker)
+		got, err := recordHeaders(hdrRecord(md))
+		is.NoErr(err)
+		is.True(len(got) > 0)
+	})
+
+	t.Run("list gone with the marker present says to remove both", func(t *testing.T) {
+		is := is.New(t)
+		md := emitted(testList, false)
+		delete(md, mirror.Headers)
+		_, err := recordHeaders(hdrRecord(md))
+		is.True(errors.Is(err, ErrCodeHeadersConflict))
+		is.True(strings.Contains(err.Error(), "to write the kafka.header.<key> entries only"))
+		delete(md, mirror.HeadersMarker)
+		_, err = recordHeaders(hdrRecord(md))
+		is.NoErr(err)
+	})
 }
