@@ -351,9 +351,12 @@ source. Rules and caveats:
   partition may hold later records before an earlier one, and the connector
   logs a WARN with `kafka_destination_post_enqueue_errors_total`. The remedy
   is to re-seed the affected partition.
-- In mirror mode a record whose `kafka.headers` metadata is missing fails with `KAFKA_HEADERS_MISSING`, and a
-  malformed one with `KAFKA_HEADERS_INVALID`: set `emitMirrorMetadata` on the source. `allowLossyHeaders` rebuilds the
-  headers from the per-key entries instead (repeated keys collapse and order is not kept).
+- In mirror mode a record whose `kafka.headers` metadata is missing fails
+  with `KAFKA_HEADERS_MISSING`: set `emitMirrorMetadata` on the source, or
+  set `allowLossyHeaders` to rebuild the headers from the per-key entries
+  (repeated keys collapse and order is not kept). A malformed
+  `kafka.headers` fails with `KAFKA_HEADERS_INVALID`; a processor rewrote
+  it, so do not edit it.
 - A mirror pipeline must keep the default error policy (a DLQ with
   `window-size: 0` or a nack threshold above 0 turns a configuration error
   into silent record loss).
