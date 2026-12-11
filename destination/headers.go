@@ -81,8 +81,8 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 				ErrCodeHeadersMarkerInvalid, err, mirror.HeadersMarker)
 		}
 		if !hasList {
-			return nil, fmt.Errorf("%w: %s is gone but %s says the source emitted it; remove %s too to send no headers from it",
-				ErrCodeHeadersConflict, mirror.Headers, mirror.HeadersMarker, mirror.HeadersMarker)
+			return nil, fmt.Errorf("%w: %s is gone but %s says the source emitted it; remove %s too to write the %s<key> entries only (remove them as well to send no headers)",
+				ErrCodeHeadersConflict, mirror.Headers, mirror.HeadersMarker, mirror.HeadersMarker, mirror.HeaderPrefix)
 		}
 	}
 	if !hasList {
@@ -110,8 +110,15 @@ func recordHeaders(r opencdc.Record) ([]kgo.RecordHeader, error) {
 	}
 	switch {
 	case listChanged && entriesChanged:
+		// Removing the marker is not a way out: without one the list is written
+		// only if the entries agree with it (checkEntriesAgree), so a record
+		// whose two views differ fails there with the same code. The two ways
+		// out are to undo the edit to one view, which leaves one changed view
+		// (the cases below), or to remove the list and the marker, which writes
+		// the entries only. headers_test.go asserts this text.
 		return nil, fmt.Errorf("%w: both %s and the %s<key> entries changed since the source emitted them; "+
-			"change one of them, or remove %s to write what is there",
+			"undo the edit to one of them so only one view differs from what the source emitted. "+
+			"Removing %s alone does not help: without it the list is written only if the entries agree with it",
 			ErrCodeHeadersConflict, mirror.Headers, mirror.HeaderPrefix, mirror.HeadersMarker)
 	case entriesChanged:
 		return reconcileHeaders(list, entries, state.Omitted), nil
