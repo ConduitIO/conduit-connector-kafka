@@ -143,11 +143,18 @@ are never written as a header.
     kept);
   - only `kafka.headers` changed: the list is written;
   - both changed, `kafka.headers` removed, or a marker that does not describe
-    the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Change one of
-    them, or remove `kafka.headers.marker` to write the list as it is.
-- A `kafka.headers` without a marker (a source that predates it) is written
-  as the list, and the record fails with `KAFKA_HEADERS_CONFLICT` if the
-  per-key entries disagree with it.
+    the record: the record fails with `KAFKA_HEADERS_CONFLICT`. Make the
+    views agree again (undo the edit to one of them). Removing
+    `kafka.headers.marker` does not skip the check, see the next item. If
+    you removed `kafka.headers`, also remove the marker: the destination
+    then writes one header per remaining per-key entry.
+- A `kafka.headers` without a marker (a source that predates it, or a
+  marker a processor removed) is written as the list only if the per-key
+  entries agree with it: each entry equals the last value of its key in the
+  list, and every key of the list has an entry, except that a key or value
+  that is not valid UTF-8 may have none. Otherwise the record
+  fails with `KAFKA_HEADERS_CONFLICT`. To write only the per-key entries,
+  remove `kafka.headers` and the marker.
 
 A malformed `kafka.headers` fails with `KAFKA_HEADERS_INVALID` and a
 malformed marker with `KAFKA_HEADERS_MARKER_INVALID`. A header is written,
