@@ -200,3 +200,27 @@ func Test_FranzConsumer_Consume_ShutdownErrorsNotLogged(t *testing.T) {
 		})
 	}
 }
+
+// Close must end the acker's flush goroutine itself. The Open ctx that
+// goroutine was started with is not guaranteed to be cancelled (before SDK
+// v0.18.4 it never was), so relying on it leaked the goroutine, and a timed
+// flush could run against a closed client.
+func TestFranzConsumer_Close_StopsAckerGoroutine(t *testing.T) {
+	is := is.New(t)
+	ctrl := gomock.NewController(t)
+	cl := NewMockClient(ctrl)
+	cl.EXPECT().Close()
+
+	cons := &FranzConsumer{
+		client: cl,
+		acker:  newBatchAcker(context.Background(), cl, 1000, time.Millisecond), // ctx never cancelled
+		iter:   &kgo.FetchesRecordIter{},
+	}
+	is.NoErr(cons.Close(context.Background()))
+
+	select {
+	case <-cons.acker.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("acker flush goroutine still running after Close")
+	}
+}
