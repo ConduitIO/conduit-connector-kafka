@@ -279,6 +279,14 @@ func (c *FranzConsumer) Ack(ctx context.Context) error {
 func (c *FranzConsumer) Close(ctx context.Context) error {
 	var multierr []error
 
+	// guard: acker-stopped-before-close tests=^TestFranzConsumer_Close_StopsAckerGoroutine$
+	// The flush goroutine must be gone before the client is closed and must not
+	// depend on the Open ctx being cancelled: it would otherwise keep
+	// committing (or failing to commit) against a closed client.
+	c.acker.Stop()
+	// guard: close-flushes-acks tests=^TestSource_Teardown_CommitsAckedOnly$
+	// Invariant 1: acks the destination confirmed are committed here, once,
+	// after the read side stopped; whatever is not committed replays.
 	if err := c.acker.Flush(ctx); err != nil {
 		multierr = append(multierr, err)
 	}
@@ -298,6 +306,12 @@ type batchAcker struct {
 	records       []*kgo.Record
 	// m is used to synchronize access to records and curBatchIndex
 	m sync.Mutex
+
+	// cancel ends scheduleFlushing's context (and any commit it has in
+	// flight); done is closed when the goroutine has returned.
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
 func newBatchAcker(ctx context.Context, client Client, batchSize int, batchDelay time.Duration) *batchAcker {
@@ -309,13 +323,34 @@ func newBatchAcker(ctx context.Context, client Client, batchSize int, batchDelay
 		records:       make([]*kgo.Record, 0, 10000), // prepare generous capacity
 	}
 
+	// The goroutine's lifetime is owned by Stop, with ctx (the Open ctx, which
+	// the SDK cancels at Teardown) as a second way out.
+	ctx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in acker.cancel and called by Stop
+	acker.cancel = cancel
+	acker.done = make(chan struct{})
 	go acker.scheduleFlushing(ctx)
 
 	return acker
 }
 
+// Stop ends the flush goroutine and waits for it. It is idempotent. It does
+// not flush: Close does that, once, after Stop.
+func (a *batchAcker) Stop() {
+	a.stopOnce.Do(a.cancel)
+	<-a.done
+}
+
 func (a *batchAcker) scheduleFlushing(ctx context.Context) {
-	ticker := time.Tick(a.batchDelay)
+	defer close(a.done)
+
+	// A non-positive delay disables timed flushing (a nil channel never
+	// fires), as time.Tick(0) did; NewTicker would panic.
+	var tick <-chan time.Time
+	if a.batchDelay > 0 {
+		ticker := time.NewTicker(a.batchDelay)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 
 	for {
 		select {
@@ -323,7 +358,7 @@ func (a *batchAcker) scheduleFlushing(ctx context.Context) {
 			sdk.Logger(ctx).Debug().Err(ctx.Err()).
 				Msg("batchAcker context done, exiting scheduleFlushing goroutine")
 			return
-		case <-ticker:
+		case <-tick:
 			err := a.Flush(ctx)
 			if err != nil {
 				sdk.Logger(ctx).Warn().Err(err).Msg("failed to flush acks")
