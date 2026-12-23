@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -64,7 +63,9 @@ func TestFranzConsumer_Opts(t *testing.T) {
 	c, err := NewFranzConsumer(context.Background(), cfg)
 	is.NoErr(err)
 
-	is.Equal(c.client.OptValue(kgo.ConsumeTopics), map[string]*regexp.Regexp{cfg.Topics[0]: nil})
+	// franz-go v1.22.3+ returns the sorted topics as documented (it returned
+	// its internal map[string]*regexp.Regexp before).
+	is.Equal(c.client.OptValue(kgo.ConsumeTopics), cfg.Topics)
 	is.Equal(c.client.OptValue(kgo.ConsumerGroup), cfg.GroupID)
 
 	is.Equal(c.client.OptValue(kgo.ClientID), cfg.ClientID)

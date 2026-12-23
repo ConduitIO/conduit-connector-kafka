@@ -2,7 +2,7 @@ services:
   redpanda:
     # REDPANDA_IMAGE selects another release (the compat workflow runs the current
     # one); the default is the version the test-redpanda job pins.
-    image: ${REDPANDA_IMAGE:-docker.redpanda.com/redpandadata/redpanda:v25.1.5@sha256:95182a95a80f187a99cfe9fa03aaf18da0a3809a6741a229572f7ec33e795c13}
+    image: ${REDPANDA_IMAGE:-docker.redpanda.com/redpandadata/redpanda:v26.1.12@sha256:3e72ea35731a893bdd3b6d283eb554416377e23766434fc85dd7941540673639}
     command:
       - redpanda start
       - --smp 1

@@ -288,7 +288,10 @@ func (c *child) kill(t *testing.T) {
 	for range c.lines {
 		// drain until the reader goroutine ends
 	}
-	<-c.done
+	// A non-nil exit error is expected: the process was just SIGKILLed.
+	if err := <-c.done; err != nil {
+		t.Logf("child exited after SIGKILL: %v", err)
+	}
 }
 
 type prefixWriter struct{ t *testing.T }
