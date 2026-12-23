@@ -1,6 +1,6 @@
 services:
   kafka:
-    image: apache/kafka-native:4.0.0@sha256:752ce3886d3be52576dd976f79bbac2a06286f43417487b52530c9928a860d50
+    image: apache/kafka-native:4.3.1@sha256:2885898ba17065023f1bd605f3a81efcfa986014f062b73b91ef5462485f9060
     healthcheck:
       test: ["CMD", "nc", "-z", "localhost", "9092"]
       # health checks happen every 2s, failures in the first 30s are not counted toward the maximum number of retries,
